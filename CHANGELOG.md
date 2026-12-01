@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Baileys: inbound media whose download address has expired (404 or 410 from the media host) is requested again from the sender and downloaded, instead of always arriving as the omitted marker; at most five such requests wait unanswered per connection (upstream 0.33.0).
+
 ## [0.26.0] - 2026-11-27
 
 ### Added
