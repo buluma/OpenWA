@@ -540,8 +540,9 @@ describe('SessionService', () => {
       const result = await service.logout('sess-uuid-1');
 
       // The distinction that matters: disconnect() leaves the device linked on the
-      // phone, logout() asks WhatsApp to remove it.
-      expect(engine.logout).toHaveBeenCalledTimes(1);
+      // phone, logout() asks WhatsApp to remove it. An API logout unlinks the bound account itself, so
+      // it is no refused link: the engine clears that account's stores.
+      expect(engine.logout.mock.calls).toEqual([[]]);
       expect(engine.disconnect).not.toHaveBeenCalled();
       expect(enginesOf().has('sess-uuid-1')).toBe(false); // map reconciled
       // Stop-mark stays set, like stop()/forceKill(): it blocks an in-flight reconnect
