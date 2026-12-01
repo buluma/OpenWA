@@ -236,6 +236,28 @@ export interface BaileysLifecycleHost {
   getOnAccountRestriction(): EngineEventCallbacks['onAccountRestriction'];
 }
 
+/** Every socket event the lifecycle listens to, detached when a socket is let go of. */
+const SOCKET_EVENTS = [
+  'connection.update',
+  'creds.update',
+  'messages.upsert',
+  'messages.update',
+  'message-receipt.update',
+  'contacts.upsert',
+  'contacts.update',
+  'chats.upsert',
+  'chats.update',
+  'chats.delete',
+  'messaging-history.set',
+  'lid-mapping.update',
+  'group-participants.update',
+  'groups.update',
+  'groups.upsert',
+  'group.join-request',
+  'call',
+  'presence.update',
+] as const;
+
 export class BaileysLifecycle {
   /** A close more than this long after the previous close restarts the backoff counter from scratch
    *  instead of inheriting an old incident's attempts. The backoff wait counts toward the gap. */
@@ -424,24 +446,7 @@ export class BaileysLifecycle {
     const previous = this.sock;
     if (previous) {
       try {
-        previous.ev.removeAllListeners('connection.update');
-        previous.ev.removeAllListeners('creds.update');
-        previous.ev.removeAllListeners('messages.upsert');
-        previous.ev.removeAllListeners('messages.update');
-        previous.ev.removeAllListeners('message-receipt.update');
-        previous.ev.removeAllListeners('contacts.upsert');
-        previous.ev.removeAllListeners('contacts.update');
-        previous.ev.removeAllListeners('chats.upsert');
-        previous.ev.removeAllListeners('chats.update');
-        previous.ev.removeAllListeners('chats.delete');
-        previous.ev.removeAllListeners('messaging-history.set');
-        previous.ev.removeAllListeners('lid-mapping.update');
-        previous.ev.removeAllListeners('group-participants.update');
-        previous.ev.removeAllListeners('groups.update');
-        previous.ev.removeAllListeners('groups.upsert');
-        previous.ev.removeAllListeners('group.join-request');
-        previous.ev.removeAllListeners('call');
-        previous.ev.removeAllListeners('presence.update');
+        this.detachSocketListeners(previous);
         void previous.end(undefined);
       } catch {
         // end() may already have run from Baileys' own close handler — a safe no-op.
@@ -1011,7 +1016,14 @@ export class BaileysLifecycle {
     return Promise.resolve();
   }
 
-  async logout(): Promise<void> {
+  private detachSocketListeners(sock: WASocket, keep: readonly string[] = []): void {
+    for (const event of SOCKET_EVENTS) {
+      if (keep.includes(event)) continue;
+      sock.ev.removeAllListeners(event);
+    }
+  }
+
+  async logout(options: { refusedLink?: boolean } = {}): Promise<void> {
     this.teardown.abort();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1025,6 +1037,19 @@ export class BaileysLifecycle {
     const sourceSock = this.sock;
     if (!sourceSock) {
       throw new Error('No live WhatsApp socket — the unlink was not sent');
+    }
+
+    // A link the session's binding refused: none of that account's messages, chats or contacts is processed from here on,
+    // so nothing of it reaches the session's stores, which are the bound account's. The close its unlink brings is an
+    // intentional one by now (aborted above), and its credentials still follow their updates until they are removed.
+    if (options.refusedLink) {
+      try {
+        this.detachSocketListeners(sourceSock, ['connection.update', 'creds.update']);
+      } catch {
+        // A socket whose emitter is already gone has nothing left to detach.
+      }
+      this.host.fenceStoredWrites();
+      this.setStatus(EngineStatus.DISCONNECTED);
     }
 
     try {
@@ -1055,7 +1080,9 @@ export class BaileysLifecycle {
       // DISCONNECTED before the awaited cleanup so no send/path observes a half-torn-down socket.
       this.localSocketShutdown(sourceSock);
       this.host.fenceStoredWrites();
-      await this.clearStoredAccountState();
+      // A refused link's account wrote nothing to the session's stores (see above): they stay, as what the session
+      // kept for its bound account does.
+      if (!options.refusedLink) await this.clearStoredAccountState();
       // Wipe the multi-file auth dir so a fresh link starts clean — stale creds would otherwise be
       // reloaded on the next connect() and block re-linking (Baileys retries them, no QR emitted).
       // A removal failure propagates: completion requires cleanup, so the operation is incomplete.
@@ -1068,6 +1095,16 @@ export class BaileysLifecycle {
       // retry. localSocketShutdown is identity-safe: it only nulls this.sock if it still points at
       // sourceSock (a concurrent reconnect may have already swapped in a fresh socket).
       this.localSocketShutdown(sourceSock);
+      // Not a refused link's credentials: kept, they would link that account again at the next start, and an unlink
+      // WhatsApp sent it later would clear the session's stores, which are the bound account's. That phone may list the
+      // device until it is removed there.
+      if (options.refusedLink) {
+        await this.clearAuthState().catch((removal: unknown) =>
+          this.host.logger.warn('Failed to remove the credentials of a refused link', {
+            error: removal instanceof Error ? removal.message : String(removal),
+          }),
+        );
+      }
       throw err;
     }
   }

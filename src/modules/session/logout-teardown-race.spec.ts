@@ -173,7 +173,8 @@ describe('SessionService logout() name-scoped teardown fence', () => {
 
     // The wrong account is torn down, the session is parked in FAILED with a reason naming both
     // numbers, and the engine is dropped. The original binding is preserved: no `{ phone: null }`.
-    expect(logout).toHaveBeenCalledTimes(1);
+    // As a refused link: the session's stores are the bound account's, and the engine keeps them.
+    expect(logout.mock.calls).toEqual([[{ refusedLink: true }]]);
     expect(lastStatusOf().get(SESSION_UUID)).toBe(SessionStatus.FAILED);
     expect(errorsOf().get(SESSION_UUID)).toEqual(expect.stringContaining('628111'));
     expect(errorsOf().get(SESSION_UUID)).toEqual(expect.stringContaining('628999'));
