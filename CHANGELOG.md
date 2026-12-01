@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: inbound media whose download address has expired (404 or 410 from the media host) is requested again from the sender and downloaded, instead of always arriving as the omitted marker; at most five such requests wait unanswered per connection (upstream 0.33.0).
 - Baileys: refusing a QR scan by a number other than the one the session is bound to no longer wipes the bound account's stored message copies and chat states, and stops processing the refused account's messages as its unlink begins; the refused number's credentials are removed even when its unlink fails, so the next start shows a QR (that phone may still list the device) (upstream 0.33.0).
 - Database: when SQLite cannot switch a database to WAL, log a boot warning naming the mode in effect and keep `synchronous = FULL` instead of the WAL-only `NORMAL` (upstream 0.33.0).
+- Audit: `GET /api/sessions/{sessionId}/qr` writes one `session_qr_generated` row per QR code and reader (API key and client address) instead of one per read, so a polling pairing dialog no longer fills the audit log (upstream 0.33.0).
 
 ## [0.26.0] - 2026-11-27
 
