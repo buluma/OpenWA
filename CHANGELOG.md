@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Database: when SQLite cannot switch a database to WAL, log a boot warning naming the mode in effect and keep `synchronous = FULL` instead of the WAL-only `NORMAL` (upstream 0.33.0).
 - Audit: `GET /api/sessions/{sessionId}/qr` writes one `session_qr_generated` row per QR code and reader (API key and client address) instead of one per read, so a polling pairing dialog no longer fills the audit log (upstream 0.33.0).
 - Baileys: after an API send to a phone number that went out to the contact's `@lid`, confirm the pair with WhatsApp off the send path, so the sent message shows in the chat listed under that `@lid` without waiting for the contact to reply; one query at a time, each pair asked about at most every 15 minutes, and none for 15 minutes after WhatsApp rate-limits one (upstream 0.33.0, without its storing of a send under another spelling of the number).
+- Baileys: a send, typing state or presence request to a phone id whose digits can be no phone number written with its country code (a leading 0 or 10, fewer than 5 digits or more than 20) no longer waits on a LID lookup WhatsApp leaves unanswered, 30 seconds and then mostly `503`; the recipient check answers at once, `400` when WhatsApp holds no account for the digits (upstream 0.35.0).
 
 ### Dependencies
 
