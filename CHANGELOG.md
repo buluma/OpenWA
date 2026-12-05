@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audit: `GET /api/sessions/{sessionId}/qr` writes one `session_qr_generated` row per QR code and reader (API key and client address) instead of one per read, so a polling pairing dialog no longer fills the audit log (upstream 0.33.0).
 - Baileys: after an API send to a phone number that went out to the contact's `@lid`, confirm the pair with WhatsApp off the send path, so the sent message shows in the chat listed under that `@lid` without waiting for the contact to reply; one query at a time, each pair asked about at most every 15 minutes, and none for 15 minutes after WhatsApp rate-limits one (upstream 0.33.0, without its storing of a send under another spelling of the number).
 
+### Dependencies
+
+- Update `engine.io` to 6.6.13, `socket.io-adapter` to 2.5.9 and `ws` to 8.23.1 in the gateway, closing high-severity advisories in Engine.IO (GHSA-v775-f652-7rv6, GHSA-c8pq-854x-25q2) and `ws` (GHSA-37g9-w4hg-h9qr); all three ship in the runtime tree, and the separate `ws` copy under `puppeteer-core` goes away (upstream 0.34.0).
+- Update `cross-spawn` to 7.1.2 in the gateway and dashboard lockfiles, closing its Windows command and argument injection advisories (GHSA-ghv9-86vm-4v8m, GHSA-w3gc-668g-rf8f, GHSA-m6qr-m48x-3xhh) (upstream 0.34.0).
+- Override `ws` to `^8.23.0` in the dashboard (8.23.1 installed), closing GHSA-37g9-w4hg-h9qr there; `engine.io-client` 6.6.8 still pins `ws` to 8.21.x (upstream 0.34.1).
+- Update `react-router` and `react-router-dom` to 7.18.7 in the dashboard bundle, closing GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj (upstream 0.34.0).
+
 ## [0.26.0] - 2026-11-27
 
 ### Added
