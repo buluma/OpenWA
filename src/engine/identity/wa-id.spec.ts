@@ -1,4 +1,5 @@
 import {
+  canBePhoneNumber,
   chatKind,
   isAddressableParticipant,
   isChannelJid,
@@ -34,6 +35,33 @@ describe('wa-id', () => {
       expect(parseWaId('123@broadcast')).toMatchObject({ kind: 'broadcast', userPart: '123' });
       expect(parseWaId('ABC@NEWSLETTER')).toMatchObject({ kind: 'newsletter', userPart: 'abc' });
       expect(parseWaId('AbCd@LID')).toMatchObject({ kind: 'lid', userPart: 'abcd' });
+    });
+  });
+
+  describe('canBePhoneNumber', () => {
+    it.each(['628123456789', '14155552671', '85291234567', '12345', '1'.repeat(20), '1100000000'])(
+      'accepts %s',
+      digits => {
+        expect(canBePhoneNumber(digits)).toBe(true);
+      },
+    );
+
+    // A leading 0 is a national prefix: no country code starts with one. Nor does a number start with 10: country
+    // code 1 has no area code starting with 0, and WhatsApp Web builds no id from such digits.
+    it.each([
+      '08123456789',
+      '0',
+      '00628123456789',
+      '1234',
+      '1'.repeat(21),
+      '',
+      '+628123456789',
+      '628123@c.us',
+      '1012345678',
+      '1000000000',
+      `10${'1'.repeat(18)}`,
+    ])('refuses %j', digits => {
+      expect(canBePhoneNumber(digits)).toBe(false);
     });
   });
 
