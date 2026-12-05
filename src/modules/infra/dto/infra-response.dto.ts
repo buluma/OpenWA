@@ -39,6 +39,15 @@ export class InfraDatabaseStatusDto {
     example: false,
   })
   running?: boolean;
+
+  @ApiProperty({
+    description:
+      'Whether this boot applied pending data-database migrations. False only for SQLite with ' +
+      '`DATABASE_SYNCHRONIZE=true`, which keeps the schema in step with the entities but skips the data changes ' +
+      'migrations make; PostgreSQL runs its migrations either way.',
+    example: true,
+  })
+  migrationsRun!: boolean;
 }
 
 export class InfraRedisStatusDto {

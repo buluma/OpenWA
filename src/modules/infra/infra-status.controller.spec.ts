@@ -66,6 +66,39 @@ describe('InfraStatusController.getStatus DB health (active SELECT 1 probe, not 
   });
 });
 
+// The dashboard's migrations card said migrations run at startup whatever the boot did; on SQLite,
+// DATABASE_SYNCHRONIZE=true boots with migrationsRun:false (app.module.ts), so every data migration was
+// skipped while the card showed a green tick.
+describe('InfraStatusController.getStatus migrationsRun', () => {
+  const build = (settings: Record<string, unknown>) => {
+    const config = {
+      get: (k: string, def?: unknown) => (k === 'engine.type' ? 'baileys' : k in settings ? settings[k] : def),
+    };
+    const ds = { isInitialized: true, query: jest.fn().mockResolvedValue([{ '1': 1 }]) };
+    return new InfraStatusController(
+      config as never,
+      ds as never,
+      ds as never,
+      { create: jest.fn() } as never,
+      { isDockerAvailable: () => false, getRunningBuiltinServices: jest.fn() } as never,
+      { isAvailable: jest.fn().mockResolvedValue(false), refreshS3Availability: jest.fn() } as never,
+      { refreshS3Availability: jest.fn() } as never,
+      undefined as never,
+    );
+  };
+
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['SQLite with synchronize off', { 'dataDatabase.type': 'sqlite', 'dataDatabase.synchronize': false }, true],
+    ['SQLite with synchronize unset', { 'dataDatabase.type': 'sqlite' }, true],
+    ['SQLite with synchronize on', { 'dataDatabase.type': 'sqlite', 'dataDatabase.synchronize': true }, false],
+    // The postgres boot runs its migrations under an advisory lock whether or not it also synchronizes.
+    ['PostgreSQL with synchronize on', { 'dataDatabase.type': 'postgres', 'dataDatabase.synchronize': true }, true],
+  ])('reports %s as migrationsRun %s', async (_label, settings, expected) => {
+    const status = await build(settings).getStatus();
+    expect(status.database.migrationsRun).toBe(expected);
+  });
+});
+
 describe('InfraStatusController.getStatus queue job counts', () => {
   function buildStatusController(opts: {
     queueEnabled: boolean;

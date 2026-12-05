@@ -556,15 +556,28 @@ export function Infrastructure() {
             </>
           )}
 
-          <div className="empty-state-card">
-            <Database size={32} className="empty-state-icon success" />
-            <p className="empty-state-title">{t('infrastructure.database.migrationsTitle')}</p>
-            <p className="migrations-status">
-              <CheckCircle size={16} />
-              {t('infrastructure.database.migrationsStatus')}
-            </p>
-            <p className="muted-hint">{t('infrastructure.database.migrationsHint')}</p>
-          </div>
+          {/* An older gateway reports no migrationsRun; it keeps the card it always showed. */}
+          {infraStatus.database.migrationsRun === false ? (
+            <div className="empty-state-card">
+              <Database size={32} className="empty-state-icon warning" />
+              <p className="empty-state-title">{t('infrastructure.database.migrationsTitle')}</p>
+              <p className="migrations-status warning">
+                <AlertTriangle size={16} />
+                {t('infrastructure.database.migrationsSkipped')}
+              </p>
+              <p className="muted-hint">{t('infrastructure.database.migrationsSkippedHint')}</p>
+            </div>
+          ) : (
+            <div className="empty-state-card">
+              <Database size={32} className="empty-state-icon success" />
+              <p className="empty-state-title">{t('infrastructure.database.migrationsTitle')}</p>
+              <p className="migrations-status">
+                <CheckCircle size={16} />
+                {t('infrastructure.database.migrationsStatus')}
+              </p>
+              <p className="muted-hint">{t('infrastructure.database.migrationsHint')}</p>
+            </div>
+          )}
 
           {dataBackupRow}
         </section>

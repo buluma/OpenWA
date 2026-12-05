@@ -1176,7 +1176,9 @@
       "sslRejectUnauthorizedDesc": "자체 서명되었거나 유효하지 않은 인증서를 거부합니다. 자체 서명 인증서를 사용하는 관리형 Postgres(Supabase, Heroku, Render, Railway)에서는 꺼 두세요.",
       "migrationsTitle": "데이터베이스 마이그레이션",
       "migrationsStatus": "대기 중인 마이그레이션은 시작 시 자동으로 적용됩니다",
-      "migrationsHint": "마이그레이션은 자동으로 관리됩니다. 수동 마이그레이션은 CLI를 사용하세요."
+      "migrationsHint": "마이그레이션은 자동으로 관리됩니다. 수동 마이그레이션은 CLI를 사용하세요.",
+      "migrationsSkipped": "마이그레이션이 실행되지 않음: DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "스키마 동기화는 테이블을 코드와 맞춰 두지만 마이그레이션의 데이터 변경은 건너뜁니다. 적용하려면 DATABASE_SYNCHRONIZE=false로 설정하고 다시 시작하세요."
     },
     "engine": {
       "title": "WhatsApp 엔진",

@@ -1176,7 +1176,9 @@
       "sslRejectUnauthorizedDesc": "Kendinden imzalı veya geçersiz sertifikaları reddeder. Kendinden imzalı sertifikalara sahip yönetilen Postgres için kapatın (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Veritabanı Geçişleri (Migrations)",
       "migrationsStatus": "Bekleyen geçişler başlangıçta otomatik olarak uygulanır",
-      "migrationsHint": "Geçişler otomatik olarak yönetilir. Manuel geçişler için CLI kullanın."
+      "migrationsHint": "Geçişler otomatik olarak yönetilir. Manuel geçişler için CLI kullanın.",
+      "migrationsSkipped": "Geçişler çalışmıyor: DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "Şema eşitleme tabloları kodla uyumlu tutar ancak geçişlerin yaptığı veri değişikliklerini atlar. Bunları uygulamak için DATABASE_SYNCHRONIZE=false ayarlayıp yeniden başlatın."
     },
     "engine": {
       "title": "WhatsApp Motoru",

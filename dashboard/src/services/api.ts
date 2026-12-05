@@ -633,8 +633,16 @@ export interface InfraStatus {
   // bundled container when Docker is unavailable. (#488) `running` = a bundled container OpenWA created is up,
   // whether or not the service uses it, beside this instance's own built-in flag (the environment's first, else the
   // saved one); false for one Docker Compose created and with that flag not true, absent while Docker is unreachable,
-  // and from an older gateway.
-  database: { connected: boolean; type: string; host: string; builtIn: boolean; running?: boolean };
+  // and from an older gateway. `migrationsRun` = this boot applied pending data migrations; false only for SQLite with
+  // DATABASE_SYNCHRONIZE=true, absent from an older gateway.
+  database: {
+    connected: boolean;
+    type: string;
+    host: string;
+    builtIn: boolean;
+    running?: boolean;
+    migrationsRun?: boolean;
+  };
   redis: { enabled: boolean; connected: boolean; host: string; port: number; builtIn: boolean; running?: boolean };
   queue: {
     enabled: boolean;
