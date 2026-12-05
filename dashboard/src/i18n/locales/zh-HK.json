@@ -1176,7 +1176,9 @@
       "sslRejectUnauthorizedDesc": "拒絕自簽署或無效的憑證。對於使用自簽署憑證的託管 Postgres（Supabase、Heroku、Render、Railway），請關閉此項。",
       "migrationsTitle": "資料庫遷移",
       "migrationsStatus": "待處理的遷移會在啟動時自動套用",
-      "migrationsHint": "遷移會自動管理。手動遷移請使用 CLI。"
+      "migrationsHint": "遷移會自動管理。手動遷移請使用 CLI。",
+      "migrationsSkipped": "遷移未執行：DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "結構同步令資料表與程式碼保持一致，但會略過遷移所作的資料變更。設定 DATABASE_SYNCHRONIZE=false 並重新啟動即可套用。"
     },
     "engine": {
       "title": "WhatsApp 引擎",

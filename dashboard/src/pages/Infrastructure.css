@@ -650,6 +650,11 @@
   opacity: 0.7;
 }
 
+.infrastructure-page .empty-state-icon.warning {
+  color: var(--warning-text);
+  opacity: 0.8;
+}
+
 .infrastructure-page .empty-state-icon.muted {
   color: var(--text-muted);
   opacity: 0.5;
@@ -671,6 +676,10 @@
   align-items: center;
   justify-content: center;
   gap: 0.375rem;
+}
+
+.infrastructure-page .migrations-status.warning {
+  color: var(--warning-text);
 }
 
 /* Shared muted hint text (migration hint, engine notes, redis disabled) */

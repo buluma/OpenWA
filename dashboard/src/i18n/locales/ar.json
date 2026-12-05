@@ -1221,7 +1221,9 @@
       "sslRejectUnauthorizedDesc": "رفض الشهادات الموقّعة ذاتيًا أو غير الصالحة. أوقفه لقواعد بيانات Postgres المُدارة ذات الشهادات الموقّعة ذاتيًا (Supabase وHeroku وRender وRailway).",
       "migrationsTitle": "ترحيل قاعدة البيانات",
       "migrationsStatus": "تُطبَّق عمليات الترحيل المعلّقة تلقائياً عند بدء التشغيل",
-      "migrationsHint": "تُدار عمليات الترحيل تلقائياً. استخدم CLI للترحيل اليدوي."
+      "migrationsHint": "تُدار عمليات الترحيل تلقائياً. استخدم CLI للترحيل اليدوي.",
+      "migrationsSkipped": "الترحيلات لا تعمل: DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "مزامنة المخطط تُبقي الجداول متوافقة مع الشيفرة لكنها تتخطى تغييرات البيانات التي تجريها الترحيلات. عيّن DATABASE_SYNCHRONIZE=false ثم أعد التشغيل لتطبيقها."
     },
     "engine": {
       "title": "محرك واتساب",

@@ -1176,7 +1176,9 @@
       "sslRejectUnauthorizedDesc": "Tolak sertifikat self-signed atau tidak valid. Nonaktifkan untuk Postgres terkelola dengan sertifikat self-signed (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Migrasi Database",
       "migrationsStatus": "Migrasi yang tertunda diterapkan otomatis saat startup",
-      "migrationsHint": "Migrasi dikelola otomatis. Gunakan CLI untuk migrasi manual."
+      "migrationsHint": "Migrasi dikelola otomatis. Gunakan CLI untuk migrasi manual.",
+      "migrationsSkipped": "Migrasi tidak berjalan: DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "Sinkronisasi skema menjaga tabel tetap sesuai dengan kode, tetapi melewati perubahan data dari migrasi. Atur DATABASE_SYNCHRONIZE=false lalu mulai ulang untuk menerapkannya."
     },
     "engine": {
       "title": "Engine WhatsApp",

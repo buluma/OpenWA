@@ -355,6 +355,30 @@ test('a failed /config read names the config, and still offers the data backup e
   await waitFor(() => assert.ok(findFetchCall('GET', '/api/infra/export-data'), 'the backup export was not requested'));
 });
 
+// The migrations card said migrations run at startup whatever the boot did; SQLite with
+// DATABASE_SYNCHRONIZE=true skips every data migration, and the card showed a green tick over it.
+test('the migrations card warns when the gateway reports migrations skipped', async () => {
+  const { screen } = rtl;
+  resetFetchCalls();
+  overrides = {
+    status: { ...INFRA_STATUS, database: { ...INFRA_STATUS.database, type: 'sqlite', migrationsRun: false } },
+  };
+  renderInfrastructure();
+
+  await screen.findByText('Migrations are not running: DATABASE_SYNCHRONIZE=true');
+  assert.ok(!screen.queryByText('Pending migrations are applied automatically at startup'));
+});
+
+test('the migrations card confirms migrations when the gateway reports them run', async () => {
+  const { screen } = rtl;
+  resetFetchCalls();
+  overrides = { status: { ...INFRA_STATUS, database: { ...INFRA_STATUS.database, migrationsRun: true } } };
+  renderInfrastructure();
+
+  await screen.findByText('Pending migrations are applied automatically at startup');
+  assert.ok(!screen.queryByText('Migrations are not running: DATABASE_SYNCHRONIZE=true'));
+});
+
 test('the storage badge names local storage in the active language', async () => {
   const { screen } = rtl;
   resetFetchCalls();

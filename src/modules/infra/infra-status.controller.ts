@@ -34,7 +34,16 @@ interface InfraStatus {
   // saved flag, the environment's first, when Docker is unavailable. (#488)
   // `running` is whether a bundled container OpenWA created is up, whether or not the service uses it; false for
   // one Docker Compose created, and absent when Docker is unavailable, since nothing can be seen or stopped then.
-  database: { connected: boolean; type: string; host: string; builtIn: boolean; running?: boolean };
+  // `migrationsRun` is whether this boot applied pending data migrations: false only for SQLite with
+  // DATABASE_SYNCHRONIZE=true, which syncs the schema but skips the data changes migrations make.
+  database: {
+    connected: boolean;
+    type: string;
+    host: string;
+    builtIn: boolean;
+    running?: boolean;
+    migrationsRun: boolean;
+  };
   redis: { enabled: boolean; connected: boolean; host: string; port: number; builtIn: boolean; running?: boolean };
   queue: {
     enabled: boolean;
@@ -258,6 +267,8 @@ export class InfraStatusController {
         host: dbHost,
         builtIn: dbBuiltIn,
         ...(running ? { running: running.database === 'openwa' && savedBuiltin.database } : {}),
+        // As app.module.ts decides it: the postgres boot always migrates; SQLite migrates unless it synchronizes.
+        migrationsRun: dbType === 'postgres' || !this.configService.get<boolean>('dataDatabase.synchronize', false),
       },
       redis: {
         enabled: redisEnabled,

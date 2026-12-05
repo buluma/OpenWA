@@ -1199,7 +1199,9 @@
       "sslRejectUnauthorizedDesc": "דחיית תעודות בחתימה עצמית או לא תקפות. כבה עבור Postgres מנוהל עם תעודות בחתימה עצמית (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Migrations של מסד הנתונים",
       "migrationsStatus": "Migrations ממתינים מוחלים אוטומטית בעת ההפעלה",
-      "migrationsHint": "ה-Migrations מנוהלים אוטומטית. ניתן להשתמש ב-CLI ל-Migrations ידניים."
+      "migrationsHint": "ה-Migrations מנוהלים אוטומטית. ניתן להשתמש ב-CLI ל-Migrations ידניים.",
+      "migrationsSkipped": "ההגירות לא רצות: DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "סנכרון הסכמה שומר על הטבלאות תואמות לקוד אך מדלג על שינויי הנתונים שההגירות מבצעות. הגדירו DATABASE_SYNCHRONIZE=false והפעילו מחדש כדי להחיל אותם."
     },
     "engine": {
       "title": "מנוע WhatsApp",

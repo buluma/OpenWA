@@ -1176,7 +1176,9 @@
       "sslRejectUnauthorizedDesc": "Selbstsignierte oder ungültige Zertifikate ablehnen. Bei verwaltetem PostgreSQL mit selbstsignierten Zertifikaten deaktivieren (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Datenbankmigrationen",
       "migrationsStatus": "Ausstehende Migrationen werden beim Start automatisch angewendet",
-      "migrationsHint": "Migrationen werden automatisch verwaltet. Verwende die CLI für manuelle Migrationen."
+      "migrationsHint": "Migrationen werden automatisch verwaltet. Verwende die CLI für manuelle Migrationen.",
+      "migrationsSkipped": "Migrationen laufen nicht: DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "Der Schema-Abgleich hält die Tabellen auf dem Stand des Codes, überspringt aber die Datenänderungen der Migrationen. Setzen Sie DATABASE_SYNCHRONIZE=false und starten Sie neu, um sie anzuwenden."
     },
     "engine": {
       "title": "WhatsApp-Engine",

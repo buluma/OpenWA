@@ -1187,7 +1187,9 @@
       "sslRejectUnauthorizedDesc": "Rejeter les certificats auto-signés ou non valides. Désactivez cette option pour les bases Postgres gérées avec des certificats auto-signés (Supabase, Heroku, Render, Railway).",
       "migrationsTitle": "Migrations de base de données",
       "migrationsStatus": "Les migrations en attente sont appliquées automatiquement au démarrage",
-      "migrationsHint": "Les migrations sont gérées automatiquement. Utilisez la CLI pour les migrations manuelles."
+      "migrationsHint": "Les migrations sont gérées automatiquement. Utilisez la CLI pour les migrations manuelles.",
+      "migrationsSkipped": "Les migrations ne s'exécutent pas : DATABASE_SYNCHRONIZE=true",
+      "migrationsSkippedHint": "La synchronisation du schéma garde les tables alignées sur le code mais ignore les modifications de données des migrations. Définissez DATABASE_SYNCHRONIZE=false et redémarrez pour les appliquer."
     },
     "engine": {
       "title": "Moteur WhatsApp",

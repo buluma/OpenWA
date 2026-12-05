@@ -21925,13 +21925,19 @@
             "type": "boolean",
             "description": "Whether a bundled PostgreSQL container OpenWA created is running, whether or not this service uses it, beside this instance's built-in flag (the environment's first). False for one Docker Compose created, or with the flag not set; absent when Docker is unreachable, where nothing can be seen or stopped.",
             "example": false
+          },
+          "migrationsRun": {
+            "type": "boolean",
+            "description": "Whether this boot applied pending data-database migrations. False only for SQLite with `DATABASE_SYNCHRONIZE=true`, which keeps the schema in step with the entities but skips the data changes migrations make; PostgreSQL runs its migrations either way.",
+            "example": true
           }
         },
         "required": [
           "connected",
           "type",
           "host",
-          "builtIn"
+          "builtIn",
+          "migrationsRun"
         ]
       },
       "InfraRedisStatusDto": {
