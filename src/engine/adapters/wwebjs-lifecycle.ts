@@ -1,4 +1,5 @@
 import * as qrcode from 'qrcode';
+import * as fs from 'fs';
 import * as path from 'path';
 import { HttpException } from '@nestjs/common';
 import { Client, LocalAuth, WAState } from 'whatsapp-web.js';
@@ -268,6 +269,16 @@ export class WwebjsLifecycle {
     }
 
     try {
+      // An image built with WITH_BROWSER=false ships no Chromium, and Puppeteer's own error for the missing
+      // binary names neither that build arg nor the engine that needs no browser.
+      const executablePath = this.host.config.puppeteer?.executablePath;
+      if (executablePath && !fs.existsSync(executablePath)) {
+        throw new Error(
+          `No browser at PUPPETEER_EXECUTABLE_PATH ${executablePath}; whatsapp-web.js needs Chromium. An image ` +
+            `built with WITH_BROWSER=false has none: rebuild it without that build arg, or use ENGINE_TYPE=baileys.`,
+        );
+      }
+
       // Build puppeteer args, including proxy if configured
       const puppeteerArgs = this.host.config.puppeteer?.args
         ? [...this.host.config.puppeteer.args]

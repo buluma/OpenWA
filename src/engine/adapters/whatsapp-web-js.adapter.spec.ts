@@ -28,6 +28,7 @@ import { type WwebjsCalls } from './wwebjs-calls';
 import { getEffectiveWebVersionInfo, resolveWebVersionPin, __resetWebVersionCache } from '../wa-web-version';
 import { resolveAuthTimeoutMs, resolveEngineInitTimeoutMs } from '../engine-init-timeout';
 import * as fs from 'fs';
+import * as os from 'os';
 import { createHash, randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
 import { EngineRegistry } from '../engine-registry.service';
@@ -526,6 +527,25 @@ describe('WhatsAppWebJsAdapter initialize() with an unusable stored proxy', () =
       proxy: { url, type: 'http' },
     });
     const onError = jest.fn();
+
+    await expect(adapter.initialize({ onError })).rejects.toThrow(reason);
+
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith(expect.stringMatching(reason));
+    expect(clientInitSpy).not.toHaveBeenCalled();
+  });
+
+  // An image built with WITH_BROWSER=false has no Chromium behind PUPPETEER_EXECUTABLE_PATH; Puppeteer's
+  // own error names neither the build arg nor the engine that needs no browser.
+  it('fails the session without launching when no browser is at the configured path', async () => {
+    const missing = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'owa-nobrowser-')), 'puppeteer-chrome');
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-no-browser',
+      sessionDataPath: './data/sessions',
+      puppeteer: { executablePath: missing },
+    });
+    const onError = jest.fn();
+    const reason = /No browser at PUPPETEER_EXECUTABLE_PATH .*WITH_BROWSER=false.*ENGINE_TYPE=baileys/;
 
     await expect(adapter.initialize({ onError })).rejects.toThrow(reason);
 
