@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Docker: the `WITH_BROWSER` build arg (`true` by default). `WITH_BROWSER=false` builds an image for Baileys only, without Chromium, the libraries installed only for it or the amd64 Chrome for Testing download (about 475 MB installed on arm64); ffmpeg stays. A whatsapp-web.js session on such an image fails at start with `No browser at PUPPETEER_EXECUTABLE_PATH ...`, which names the build arg, instead of Puppeteer's launch error; the same check catches any `PUPPETEER_EXECUTABLE_PATH` that points at nothing.
+
 ### Fixed
 
 - Baileys: inbound media whose download address has expired (404 or 410 from the media host) is requested again from the sender and downloaded, instead of always arriving as the omitted marker; at most five such requests wait unanswered per connection (upstream 0.33.0).

@@ -69,6 +69,8 @@ walks every production dependency (#1045), so the entrypoint re-owns only the wr
 and then drops privileges. Chromium comes from Chrome for Testing on amd64 and from Debian's
 `chromium` package on arm64; see the `Dockerfile` for the multi-arch build.
 
+A deployment that runs only Baileys can build without the browser: `docker build --build-arg WITH_BROWSER=false .`, or `build: args: { WITH_BROWSER: "false" }` under `openwa-api` in a compose override. That image leaves out Chromium, the libraries installed only for it and the amd64 Chrome for Testing download (about 475 MB installed on arm64); ffmpeg stays, as the Baileys voice-note waveform uses it. Switching such a deployment to `ENGINE_TYPE=whatsapp-web.js` needs a rebuild without the arg: until then a whatsapp-web.js session fails at start with `No browser at PUPPETEER_EXECUTABLE_PATH ...`. Any value other than `true` or `false` fails the build.
+
 The healthcheck probes the `PORT` of the container environment, falling back to 2785. To run the
 image on another port, pass `PORT` as an environment variable (`docker run -e PORT=8080 ...`): the
 probe never reads a mounted `.env` or `data/.env.generated`, so a `PORT` set only in one of those
