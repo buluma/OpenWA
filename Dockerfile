@@ -92,6 +92,11 @@ ENV NODE_ENV=production
 # --no-sandbox would otherwise get a chromium that can't launch. Verified on real arm64 hardware:
 # with --no-install-recommends the package is dropped, and chromium launches fine under --no-sandbox.
 ARG TARGETARCH
+# WITH_BROWSER=false builds an image for ENGINE_TYPE=baileys only: no Chromium, no libraries listed
+# only for it, and no Chrome for Testing download (about 475 MB installed on arm64). whatsapp-web.js
+# stays installed, since the engine factory loads it at boot, but a session on it fails at start
+# naming this arg (wwebjs-lifecycle.ts). ffmpeg stays: the Baileys voice-note waveform uses it.
+ARG WITH_BROWSER=true
 # sqlite3 ships the CLI so an in-container scripts/backup.sh run takes online-consistent SQLite
 # snapshots (.backup) instead of plain-copying a live database (which can archive a torn file). The
 # DATABASE_TYPE=postgres half of the same script needs pg_dump, installed further down.
@@ -107,8 +112,10 @@ ARG TARGETARCH
 # (libpcre2, libc, openssl and the rest) keep that snapshot's versions, and `apt-get install` upgrades
 # only the packages it names. A bookworm-security fix published after the snapshot reaches them here,
 # and the release workflow rebuilds this layer without cache so the fix is actually picked up.
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    $([ "$TARGETARCH" = arm64 ] && echo "chromium chromium-sandbox") \
+RUN case "$WITH_BROWSER" in true|false) ;; *) echo "WITH_BROWSER must be true or false" >&2; exit 1 ;; esac \
+    && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+    $([ "$WITH_BROWSER" = true ] && [ "$TARGETARCH" = arm64 ] && echo "chromium chromium-sandbox") \
+    $([ "$WITH_BROWSER" = true ] && echo " \
     fonts-liberation \
     libappindicator3-1 \
     libasound2 \
@@ -125,7 +132,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     libxcomposite1 \
     libxdamage1 \
     libxrandr2 \
-    xdg-utils \
+    xdg-utils") \
     dumb-init \
     gosu \
     patch \
@@ -250,7 +257,9 @@ RUN bun install --frozen-lockfile --production --ignore-scripts \
 # new whatsapp-web.js session reaches its QR code. A new major cannot be rolled back without
 # restoring sessions/ (an older Chrome deletes the IndexedDB a newer one opened), so give the bump a
 # CHANGELOG upgrade note.
-RUN if [ "$TARGETARCH" = arm64 ]; then \
+RUN if [ "$WITH_BROWSER" != true ]; then \
+        :; \
+    elif [ "$TARGETARCH" = arm64 ]; then \
         ln -s /usr/bin/chromium /usr/local/bin/puppeteer-chrome; \
     else \
         mkdir -p /opt/puppeteer && \
