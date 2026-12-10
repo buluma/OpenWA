@@ -164,6 +164,6 @@ describe('unappliedPatchesMessage', () => {
   });
 
   it('names the Baileys package for the baileys family', () => {
-    expect(unappliedPatchesMessage('baileys', ['patch-baileys-appstate'])).toContain('@whiskeysockets/baileys');
+    expect(unappliedPatchesMessage('baileys', ['patch-baileys-pairing'])).toContain('@whiskeysockets/baileys');
   });
 });
