@@ -82,6 +82,7 @@ const CHAT_EVENTS = new Set([
   'group.update',
   'presence.update',
   'event.response',
+  'chat.update',
 ]);
 
 /**
@@ -936,6 +937,11 @@ export class EventsGateway implements OnGatewayInit, OnGatewayConnection, OnGate
   /** Emit an RSVP to a WhatsApp event (Baileys only). Payload mirrors the `event.response` webhook. */
   emitEventResponse(sessionId: string, data: Record<string, unknown>) {
     this.emitToRooms(sessionId, 'event.response', data);
+  }
+
+  /** Emit a chat's mute and archive state after either changed. Payload mirrors the `chat.update` webhook. */
+  emitChatUpdate(sessionId: string, data: Record<string, unknown>) {
+    this.emitToRooms(sessionId, 'chat.update', data);
   }
 
   /**

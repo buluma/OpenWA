@@ -296,6 +296,17 @@ export class SessionEngineEventWiring {
         host.eventsGateway.emitEventResponse(id, payload);
         void host.webhookService.dispatch(id, 'event.response', payload);
       },
+      onChatUpdate: (event): void => {
+        if (!host.isLiveEngine(id, engine) || !host.ownsSession(id)) return;
+        this.logger.debug(`Chat update: ${event.chatId} muted=${event.muted} archived=${event.archived}`, {
+          sessionId: id,
+          chatId: event.chatId,
+          action: 'chat_update',
+        });
+        const payload = { sessionId: id, ...event };
+        host.eventsGateway.emitChatUpdate(id, payload);
+        void host.webhookService.dispatch(id, 'chat.update', payload);
+      },
       onGroupEvent: (event): void => {
         if (!host.isLiveEngine(id, engine)) return;
         this.logger.debug(`Group event: ${event.kind} in ${event.groupId}`, {

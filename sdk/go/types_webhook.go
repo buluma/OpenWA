@@ -28,6 +28,7 @@ const (
 	EventSessionRestriction   WebhookEvent = "session.restriction"
 	EventPresenceUpdate       WebhookEvent = "presence.update"
 	EventEventResponse        WebhookEvent = "event.response"
+	EventChatUpdate           WebhookEvent = "chat.update"
 	EventCallAccepted         WebhookEvent = "call.accepted"
 	EventCallRejected         WebhookEvent = "call.rejected"
 	EventCallMissed           WebhookEvent = "call.missed"

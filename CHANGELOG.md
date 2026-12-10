@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Webhooks and WebSocket: a `chat.update` event with a chat's whole mute and archive state (`chatId`, `muted`, `muteExpiration`, `archived`) after a change on the phone, another linked device or through the API, on both engines. Baileys reports it once the persisted write lands, under each id the chat is listed by, and reports a deleted muted or archived chat as neither; the state a history sync brings in is not reported. whatsapp-web.js reports archives from `chat_archived` and mutes from WhatsApp Web's mute collection. The dashboard webhook form and the JavaScript, Python, Go and Java SDKs list the event (upstream unreleased).
 - Docker: the `WITH_BROWSER` build arg (`true` by default). `WITH_BROWSER=false` builds an image for Baileys only, without Chromium, the libraries installed only for it or the amd64 Chrome for Testing download (about 475 MB installed on arm64); ffmpeg stays. A whatsapp-web.js session on such an image fails at start with `No browser at PUPPETEER_EXECUTABLE_PATH ...`, which names the build arg, instead of Puppeteer's launch error; the same check catches any `PUPPETEER_EXECUTABLE_PATH` that points at nothing.
 
 ### Changed

@@ -19,6 +19,7 @@ export const availableEventNames = [
   'session.restriction',
   'presence.update',
   'event.response',
+  'chat.update',
   'group.join',
   'group.leave',
   'group.update',
