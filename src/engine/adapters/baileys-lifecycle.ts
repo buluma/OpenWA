@@ -207,6 +207,10 @@ export interface BaileysLifecycleHost {
   removeChats: BaileysSessionStore['removeChats'];
   /** Drop cached send-path recipient number-id lookups when a socket is replaced or torn down. */
   clearNumberIdCache?: () => void;
+  /** End the wait for the replay of a chat's mark-read write: a count the filter took out was that replay. */
+  endReadEcho?: BaileysSessionStore['endReadEcho'];
+  /** Forget the replays the session awaits of its own mark-read writes: the socket that held them is replaced. */
+  dropReadEchoes?: BaileysSessionStore['dropReadEchoes'];
   /** List the chats the gateway stored messages of (once, before the first socket opens). */
   seedStoredPreviews: BaileysSessionStore['seedStoredPreviews'];
   /** Learn lid<->phone mappings pushed by the socket (messaging-history.set, lid-mapping.update). */
@@ -480,9 +484,11 @@ export class BaileysLifecycle {
     }
 
     // Group changes made while the previous socket was down never reached it, so nothing it cached is
-    // trusted by the next one.
+    // trusted by the next one. The same holds for the replay of a write it still held: ending the socket destroys its
+    // event buffer, and a zero the next socket brings is a read of the account, not that replay.
     this.groupMetadata.clear();
     this.host.clearNumberIdCache?.();
+    this.host.dropReadEchoes?.();
 
     const fetchDispatcher = this.fetchDispatcher();
     const sock: WASocket = b.default({
@@ -640,8 +646,17 @@ export class BaileysLifecycle {
         if (Object.hasOwn(update, 'ephemeralExpiration')) this.groupMetadata.invalidate(update.id);
       }
       // A message that is none of its own leaves the chat as it was: its count stays out, and so does its time, which
-      // would bring back a chat WhatsApp deleted.
-      this.host.upsertChats((updates ?? []).flatMap(update => withoutNonContentMessage(update, this.loadedLib) ?? []));
+      // would bring back a chat WhatsApp deleted. A count taken out may be the one the library summed the replay of the
+      // session's own read into, and upsertChats never sees it, so it ends the wait for that replay here.
+      this.host.upsertChats(
+        (updates ?? []).flatMap(update => {
+          const kept = withoutNonContentMessage(update, this.loadedLib);
+          if (update.id && Object.hasOwn(update, 'unreadCount') && !(kept && Object.hasOwn(kept, 'unreadCount'))) {
+            this.host.endReadEcho?.(update.id);
+          }
+          return kept ?? [];
+        }),
+      );
     });
     sock.ev.on('chats.delete', ids => {
       this.host.logger.debug('Baileys chats event', {

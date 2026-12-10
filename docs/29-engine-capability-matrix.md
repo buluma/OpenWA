@@ -1010,9 +1010,20 @@ adapter boundary — none silently stubs.
   session's own chat list and sends nothing for it: Baileys lowers the count for no receipt the session
   sends, so a chat read through the gateway stayed listed as unread. Only a chat marked unread by hand
   (listed with `unreadCount` `-1`, by `markUnread` or on the phone) takes a second write, `chatModify`
-  with `markRead: true` keyed to the chat's last known message, which undoes the mark in the account's
-  app state. It does not change the answer: when WhatsApp refuses it or does not confirm it, a warning
-  is logged, `POST chats/read` still answers `{"success": true}`, and the chat stays marked unread.
+  with `markRead: true` keyed to the chat's newest message in memory or stored, which undoes the mark in the
+  account's app state. A message received after the mark puts its count in place of the `-1`; the session
+  remembers a mark it has listed, and the read that covers the message undoes it as well. A mark the session
+  never listed is not remembered: one that Baileys delivers in one batch with a message, as after a reconnect,
+  arrives as that message's count alone, so the read sends the receipt and the mark stays on the account. A
+  read that a newer message overtook, recorded or still being processed, leaves the count alone. The write
+  does not change the answer: when WhatsApp refuses it or does not confirm it within the request budget, a
+  warning is logged, `POST chats/read` still answers `{"success": true}`, and the chat is listed with `-1`
+  again. A write WhatsApp confirms only after that budget is replayed by Baileys as a count of `0`, which also
+  clears the count of a message received in the meantime. A write confirmed in time is replayed before the
+  read returns, or while Baileys' event buffer still holds it, and the session then keeps the count of a
+  message received after the read reset the counts; a read made on the phone while the buffer still holds
+  that replay (a tenth of a second, longer while other work keeps the buffer open) reaches the session
+  together with it, is taken for it, and leaves the count of the message it read listed until the next read.
 - **`setProfileName` / `setProfilePicture` / `deleteProfilePicture` refusals (baileys).**
   whatsapp-web.js reads a page-side verdict for all three (`setDisplayName` and `setProfilePicture`
   resolve `false`, `deleteProfilePicture` resolves an explicit `false`) and raises a `403`. The

@@ -1284,6 +1284,63 @@ describe('BaileysSessionStore', () => {
       expect(store.lastInboundMessage(PHONE)?.key.id).toBe('IN');
     });
 
+    describe('followsLastInbound: a message still being processed that would be the newest received', () => {
+      const pending = (over: Partial<{ chatJid: string; id: string; timestamp: number; order: number }> = {}) => ({
+        chatJid: PHONE,
+        id: 'NEW',
+        timestamp: 101,
+        order: 9,
+        ...over,
+      });
+      beforeEach(() => {
+        store.upsertChats([{ id: PHONE }]);
+        store.recordMessage(msg(PHONE, 'IN', 100));
+      });
+
+      it('is true for a message of a later second', () => {
+        expect(store.followsLastInbound('628111@c.us', [pending()])).toBe(true);
+      });
+
+      it('is true for a message of the same second that was observed later', () => {
+        expect(store.followsLastInbound('628111@c.us', [pending({ timestamp: 100, order: 9 })])).toBe(true);
+      });
+
+      it('is false for a message of the same second that was observed earlier', () => {
+        expect(store.followsLastInbound('628111@c.us', [pending({ timestamp: 100, order: 0 })])).toBe(false);
+      });
+
+      it('is false for a message of an earlier second', () => {
+        expect(store.followsLastInbound('628111@c.us', [pending({ timestamp: 99 })])).toBe(false);
+      });
+
+      it('is false for a repeat delivery of the newest message recorded', () => {
+        expect(store.followsLastInbound('628111@c.us', [pending({ id: 'IN', timestamp: 100, order: 9 })])).toBe(false);
+        expect(store.followsLastInbound('628111@c.us', [pending({ id: 'IN', timestamp: 101 })])).toBe(false);
+      });
+
+      it('is false for a message of another chat, and for none', () => {
+        expect(store.followsLastInbound('628111@c.us', [pending({ chatJid: '628222@s.whatsapp.net' })])).toBe(false);
+        expect(store.followsLastInbound('628111@c.us', [])).toBe(false);
+      });
+
+      it('is true when any one of several qualifies', () => {
+        const older = pending({ id: 'OLD', timestamp: 90 });
+        expect(store.followsLastInbound('628111@c.us', [older, pending()])).toBe(true);
+      });
+
+      it('is true for any message of the chat when none has been recorded', () => {
+        const fresh = new BaileysSessionStore();
+        expect(fresh.followsLastInbound('628111@c.us', [pending({ timestamp: 1, order: 0 })])).toBe(true);
+      });
+
+      it('finds the chat under any spelling of it', () => {
+        store.addLidMappings([{ lid: LID, pn: PHONE }]);
+        expect(store.followsLastInbound('628111@c.us', [pending({ chatJid: LID })])).toBe(true);
+        expect(store.followsLastInbound(LID, [pending({ chatJid: PHONE })])).toBe(true);
+        expect(store.followsLastInbound(PHONE, [pending({ chatJid: '628111@c.us' })])).toBe(true);
+      });
+    });
+
     it('keeps one entry when a chat with no record yet is addressed in both dialects', () => {
       store.recordMessage(msg('628111@c.us', 'OUT', 100, true));
       store.recordKeyLidMappings({ remoteJid: LID, remoteJidAlt: PHONE });
@@ -1326,6 +1383,9 @@ describe('BaileysSessionStore', () => {
     });
     const newStore = () => new BaileysSessionStore(undefined, SID, fake);
     const flush = () => new Promise(resolve => setImmediate(resolve));
+    /** The count each row of the list carries, by the id it is listed under (the rows come in no promised order). */
+    const countsById = (s: BaileysSessionStore): Record<string, number | undefined> =>
+      Object.fromEntries(s.listChats().map(chat => [chat.id, chat.unreadCount]));
     // A decoded proto.Conversation: the fields default to null on the prototype.
     const historyChat = (id: string) =>
       Object.assign(Object.create({ archived: null, pinned: null, muteEndTime: null }) as object, {
@@ -1333,7 +1393,7 @@ describe('BaileysSessionStore', () => {
         name: 'Alice',
       }) as Record<string, unknown>;
 
-    it('lists the phone and lid records apart and keeps a state WhatsApp syncs under the lid, across a restart', () => {
+    it('lists a state WhatsApp syncs under the lid on the phone row, across a restart', () => {
       const s = newStore();
       s.upsertChats([historyChat(PHONE)]);
       s.addLidMappings([{ lid: LID, pn: PHONE }]);
@@ -1343,10 +1403,7 @@ describe('BaileysSessionStore', () => {
         { id: LID, muteEndTime: -1 },
       ]);
       const expected = { id: '628111@c.us', name: 'Alice', pinned: true, archived: true, muted: true };
-      expect(s.listChats()).toEqual([
-        expect.objectContaining(expected),
-        expect.objectContaining({ id: '484848@lid', pinned: true, archived: true, muted: true }),
-      ]);
+      expect(s.listChats()).toEqual([expect.objectContaining(expected)]);
       expect([...fake.rows.keys()]).toEqual([K(PHONE)]);
 
       const restarted = newStore();
@@ -1583,15 +1640,34 @@ describe('BaileysSessionStore', () => {
         expect(s.listChats()).toEqual([expect.objectContaining({ id: '628111@c.us' })]);
       });
 
-      it('keeps the update for a chat the session holds a record of under its other spelling', () => {
-        // No persisted state, so only the record the update creates under the phone spelling can show the change.
-        const s = new BaileysSessionStore();
-        s.addLidMappings([{ lid: LID, pn: PHONE }]);
-        s.upsertChats([{ id: LID, archived: true, conversationTimestamp: 1_700_000_000 }]);
+      // A record under the other spelling of the id would be a second row at the epoch beside the chat's own, so the pair
+      // creates none; the state it carries goes to the chat's record and its persisted row, which unarchive the chat.
+      describe.each([
+        ['a lid', LID, PHONE],
+        ['a phone', PHONE, LID],
+      ])('a chat held under %s, when the pair comes with the other spelling', (_held, held, other) => {
+        it('adds no second row', () => {
+          const s = newStore();
+          s.addLidMappings([{ lid: LID, pn: PHONE }]);
+          s.upsertChats([{ id: held, conversationTimestamp: 1_700_000_000 }]);
+          const before = s.listChats().map(chat => chat.id);
 
-        s.upsertChats([{ id: PHONE, ...UNARCHIVES }]);
+          s.upsertChats([{ id: other, ...UNARCHIVES }]);
 
-        expect(s.listChats().find(chat => chat.id === '628111@c.us')).toMatchObject({ archived: false });
+          expect(before).toHaveLength(1);
+          expect(s.listChats().map(chat => chat.id)).toEqual(before);
+        });
+
+        it('still unarchives the chat that is listed', () => {
+          const s = newStore();
+          s.addLidMappings([{ lid: LID, pn: PHONE }]);
+          s.upsertChats([{ id: held, archived: true, conversationTimestamp: 1_700_000_000 }]);
+
+          s.upsertChats([{ id: other, ...UNARCHIVES }]);
+
+          const listed = s.listChats().find(chat => chat.id === held.replace('@s.whatsapp.net', '@c.us'));
+          expect(listed).toMatchObject({ archived: false });
+        });
       });
 
       it('unarchives a chat the session holds a record of', () => {
@@ -1622,6 +1698,167 @@ describe('BaileysSessionStore', () => {
         s.upsertChats([{ id: PHONE, ...UNARCHIVES }]);
 
         expect(s.listChats()).toEqual([]);
+      });
+    });
+
+    // WhatsApp syncs a lid-migrated contact's pin, mute and archive under the lid while the chat can be held under its
+    // phone, and the other way round. An update that names no time and no message goes to the row the chat is listed
+    // under: a record of its own under the other spelling would be a second row at the epoch.
+    describe.each([
+      ['a lid', LID, PHONE, '484848@lid'],
+      ['a phone', PHONE, LID, '628111@c.us'],
+    ])('a chat held under %s, with a state synced under the other spelling', (_held, held, other, listed) => {
+      const T = 1_700_000_000;
+      describe.each([
+        ['with', () => newStore()],
+        ['without', () => new BaileysSessionStore()],
+      ])('%s a chat-state store', (_with, create) => {
+        it.each([
+          ['a pin', {}, { pinned: T + 100 }, { pinned: true }],
+          ['a mute', {}, { muteEndTime: -1 }, { muted: true }],
+          ['an archive', {}, { archived: true }, { archived: true }],
+          ['the unarchive pair', { archived: true }, { archived: false, readOnly: false }, { archived: false }],
+          ['a read mark', {}, { unreadCount: -1 }, { unreadCount: -1 }],
+          ['a read', { unreadCount: 3 }, { unreadCount: 0 }, { unreadCount: 0 }],
+        ])('lists %s on the one row of the chat', (_what, before, update, state) => {
+          const s = create();
+          s.addLidMappings([{ lid: LID, pn: PHONE }]);
+          s.upsertChats([{ id: held, conversationTimestamp: T, unreadCount: 0, ...before }]);
+
+          s.upsertChats([{ id: other, ...update }]);
+
+          expect(s.listChats()).toEqual([expect.objectContaining({ id: listed, timestamp: T, ...state })]);
+        });
+
+        it('applies a timer change to the one row of the chat', () => {
+          const s = create();
+          s.addLidMappings([{ lid: LID, pn: PHONE }]);
+          s.upsertChats([{ id: held, conversationTimestamp: T }]);
+
+          s.upsertChats([{ id: other, ephemeralExpiration: 86_400, ephemeralSettingTimestamp: T + 100 }]);
+
+          expect(s.listChats().map(chat => [chat.id, chat.timestamp])).toEqual([[listed, T]]);
+          expect(s.getEphemeralExpiration(held)).toBe(86_400);
+          expect(s.getEphemeralExpiration(other)).toBe(86_400);
+        });
+      });
+    });
+
+    describe('a state synced under a spelling the chat holds no record under', () => {
+      const T = 1_700_000_000;
+
+      it('goes to the most recently active record of a chat held under two spellings', () => {
+        const s = new BaileysSessionStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.upsertChats([
+          { id: PHONE, conversationTimestamp: T },
+          { id: LID, conversationTimestamp: T + 100 },
+        ]);
+
+        s.upsertChats([{ id: '628111@c.us', pinned: T + 200 }]);
+
+        expect(Object.fromEntries(s.listChats().map(chat => [chat.id, chat.pinned]))).toEqual({
+          '628111@c.us': false,
+          '484848@lid': true,
+        });
+      });
+
+      it('goes to the row a recorded message lists under the other spelling', () => {
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.recordMessage({
+          key: { remoteJid: PHONE, fromMe: false, id: 'M1' },
+          message: { conversation: 'hi' },
+          messageTimestamp: T,
+        });
+
+        s.upsertChats([{ id: LID, muteEndTime: -1 }]);
+
+        expect(s.listChats()).toEqual([expect.objectContaining({ id: '628111@c.us', muted: true, lastMessage: 'hi' })]);
+      });
+
+      it('goes to the row a stored message lists under the other spelling, as after a restart', () => {
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.seedStoredPreviews([
+          { chatId: '628111@c.us', id: 'M1', fromMe: false, timestamp: T, body: 'hello', type: 'text' },
+        ]);
+
+        s.upsertChats([{ id: LID, pinned: T + 100 }]);
+
+        expect(s.listChats()).toEqual([expect.objectContaining({ id: '628111@c.us', pinned: true, timestamp: T })]);
+      });
+
+      it('goes to the row a persisted state lists, as after a restart', () => {
+        fake.rows.set(K(PHONE), { muteEndTime: null, archived: false, pinned: true });
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+
+        s.upsertChats([{ id: LID, muteEndTime: -1 }]);
+
+        expect(s.listChats()).toEqual([expect.objectContaining({ id: '628111@c.us', pinned: true, muted: true })]);
+      });
+
+      it('stays on its own spelling for a phone mapped to two lids, which is no one chat', () => {
+        const s = new BaileysSessionStore();
+        s.addLidMappings([
+          { lid: LID, pn: PHONE },
+          { lid: '939393@lid', pn: PHONE },
+        ]);
+        s.upsertChats([{ id: LID, conversationTimestamp: T }]);
+
+        s.upsertChats([{ id: PHONE, pinned: T + 100 }]);
+
+        expect(Object.fromEntries(s.listChats().map(chat => [chat.id, chat.pinned]))).toEqual({
+          '484848@lid': false,
+          '628111@c.us': true,
+        });
+      });
+
+      it('lists a chat held under its lid once, with the state persisted under its phone', () => {
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.upsertChats([{ id: LID, conversationTimestamp: T }]);
+
+        s.upsertChats([{ id: LID, pinned: T + 100 }]);
+
+        expect([...fake.rows.keys()]).toEqual([K(PHONE)]);
+        expect(s.listChats()).toEqual([expect.objectContaining({ id: '484848@lid', pinned: true, timestamp: T })]);
+      });
+
+      it('lists one row for the state rows of both spellings of a chat it holds no record of', () => {
+        fake.rows.set(K(LID), { muteEndTime: null, archived: true, pinned: false });
+        fake.rows.set(K(PHONE), { muteEndTime: null, archived: false, pinned: true });
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+
+        expect(s.listChats()).toEqual([expect.objectContaining({ pinned: true })]);
+      });
+
+      it('still lists a row of its own for an update that names a time', () => {
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.upsertChats([{ id: PHONE, conversationTimestamp: T }]);
+
+        s.upsertChats([{ id: LID, conversationTimestamp: T + 100, unreadCount: 1 }]);
+
+        expect(
+          s
+            .listChats()
+            .map(chat => chat.id)
+            .sort(),
+        ).toEqual(['484848@lid', '628111@c.us']);
+      });
+
+      it('still lists a chat held under neither spelling at the epoch', () => {
+        const s = newStore();
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+
+        s.upsertChats([{ id: LID, pinned: T }]);
+
+        expect(s.listChats()).toEqual(
+          expect.arrayContaining([expect.objectContaining({ id: '484848@lid', pinned: true, timestamp: 0 })]),
+        );
       });
     });
 
@@ -1679,6 +1916,104 @@ describe('BaileysSessionStore', () => {
           expect.objectContaining({ id: '628111@c.us', unreadCount: 0, timestamp: 10 }),
         ]),
       );
+    });
+
+    it.each([
+      ['its phone', '628111@c.us'],
+      ['its lid', LID],
+    ])('sets the unread count back to zero under both records once the chat is read by %s', (_form, chatId) => {
+      const s = new BaileysSessionStore();
+      s.upsertChats([
+        { id: PHONE, name: 'Alice', unreadCount: 1, conversationTimestamp: 10 },
+        { id: LID, unreadCount: 2, conversationTimestamp: 50 },
+        { id: '628222@s.whatsapp.net', unreadCount: 3, conversationTimestamp: 60 },
+      ]);
+      s.addLidMappings([{ lid: LID, pn: PHONE }]);
+      s.clearUnread(chatId);
+      expect(s.listChats()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: LID, unreadCount: 0 }),
+          expect.objectContaining({ id: '628111@c.us', unreadCount: 0 }),
+          expect.objectContaining({ id: '628222@c.us', unreadCount: 3 }),
+        ]),
+      );
+    });
+
+    it('lists no chat for a read of one it holds no record of', () => {
+      const s = new BaileysSessionStore();
+      s.clearUnread('628333@c.us');
+      expect(s.listChats()).toEqual([]);
+    });
+
+    it('leaves an unread mark set by hand to the write that undoes it', () => {
+      const s = new BaileysSessionStore();
+      s.upsertChats([{ id: PHONE, unreadCount: -1, conversationTimestamp: 10 }]);
+      expect(s.isMarkedUnread('628111@c.us')).toBe(true);
+      s.clearUnread('628111@c.us');
+      expect(s.listChats()).toEqual([expect.objectContaining({ id: '628111@c.us', unreadCount: -1 })]);
+      // The patch Baileys replays for the read mark is what clears it.
+      s.upsertChats([{ id: PHONE, unreadCount: 0 }]);
+      expect(s.isMarkedUnread('628111@c.us')).toBe(false);
+    });
+
+    it('clears a mark from every record of the chat once the write that undoes it is confirmed', () => {
+      // The mark was set while the chat was keyed by its phone; newer messages count under its lid, which
+      // is the record Baileys clears. Left on the phone record, the mark made every later read undo it again.
+      const s = new BaileysSessionStore();
+      s.upsertChats([
+        { id: PHONE, unreadCount: -1, conversationTimestamp: 10 },
+        { id: LID, unreadCount: 1, conversationTimestamp: 50 },
+      ]);
+      s.addLidMappings([{ lid: LID, pn: PHONE }]);
+      expect(s.isMarkedUnread(LID)).toBe(true);
+      s.clearUnread(LID, true);
+      expect(s.isMarkedUnread(LID)).toBe(false);
+      expect(s.isMarkedUnread('628111@c.us')).toBe(false);
+      // Only the mark: the count of a message that arrived while the write was out is not covered by it.
+      expect(countsById(s)).toEqual({ '628111@c.us': 0, [LID]: 1 });
+      s.clearUnread(LID);
+      expect(countsById(s)).toEqual({ '628111@c.us': 0, [LID]: 0 });
+    });
+
+    describe('keepUnread: the chat is listed unread again after a zero a message was counted under', () => {
+      it('counts one on the most recently active record when every record reads zero', () => {
+        const s = new BaileysSessionStore();
+        s.upsertChats([
+          { id: PHONE, unreadCount: 0, conversationTimestamp: 10 },
+          { id: LID, unreadCount: 0, conversationTimestamp: 50 },
+        ]);
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.keepUnread('628111@c.us');
+        expect(countsById(s)).toEqual({ '628111@c.us': 0, [LID]: 1 });
+      });
+
+      it('counts one on a record that lists no count yet', () => {
+        const s = new BaileysSessionStore();
+        s.upsertChats([{ id: PHONE, conversationTimestamp: 10 }]);
+        s.keepUnread(PHONE);
+        expect(countsById(s)).toEqual({ '628111@c.us': 1 });
+      });
+
+      it('leaves a chat that holds a count or a mark as it is', () => {
+        const s = new BaileysSessionStore();
+        s.upsertChats([
+          { id: PHONE, unreadCount: 0, conversationTimestamp: 10 },
+          { id: LID, unreadCount: 2, conversationTimestamp: 5 },
+        ]);
+        s.addLidMappings([{ lid: LID, pn: PHONE }]);
+        s.keepUnread(PHONE);
+        expect(countsById(s)).toEqual({ '628111@c.us': 0, [LID]: 2 });
+        const marked = new BaileysSessionStore();
+        marked.upsertChats([{ id: PHONE, unreadCount: -1, conversationTimestamp: 10 }]);
+        marked.keepUnread(PHONE);
+        expect(countsById(marked)).toEqual({ '628111@c.us': -1 });
+      });
+
+      it('lists no chat for one it holds no record of', () => {
+        const s = new BaileysSessionStore();
+        s.keepUnread('628333@c.us');
+        expect(s.listChats()).toEqual([]);
+      });
     });
 
     it('shows a preview filed under the lid before the mapping on the merged row, newest first', () => {
