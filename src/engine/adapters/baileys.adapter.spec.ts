@@ -35,6 +35,8 @@ class FakeSock extends EventEmitter {
     removeAllListeners: (event: string) => {
       this.emitter.removeAllListeners(event);
     },
+    // Whether the event buffer is open, which holds the replay of an own app-state write until it flushes.
+    isBuffering: jest.fn(() => false),
   };
   public emitter = new EventEmitter();
   public user: { id: string; lid?: string; name?: string } | undefined;
@@ -166,6 +168,8 @@ jest.mock('@whiskeysockets/baileys', () => ({
     }
   },
   getContentType: jest.fn(() => 'conversation'),
+  // What Baileys counts as unread: every message of these tests is real content, so this is identity-true.
+  isRealMessage: jest.fn(() => true),
   // The adapter now downloads via 'stream' mode, so resolve to an async-iterable of chunks (factory is
   // hoisted above imports, so this stays inline; tests override with the `streamOf` helper below).
   downloadMediaMessage: jest.fn(() =>
@@ -1021,6 +1025,30 @@ describe('BaileysAdapter lifecycle & status', () => {
       await new Promise(r => setImmediate(r)); // let the async connect() body reach makeWASocket
       expect(makeWASocket).toHaveBeenCalledTimes(1);
       expect(onDisconnected).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('on a recoverable close: forgets the replays it awaited of the socket that closed', async () => {
+    const adapter = newAdapter();
+    await adapter.initialize(noopCallbacks({}));
+    const forget = jest.spyOn(
+      (adapter as unknown as { sessionStore: { dropReadEchoes(): void } }).sessionStore,
+      'dropReadEchoes',
+    );
+    forget.mockClear();
+
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    try {
+      fakeSock.fire('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode: 515 } } },
+      });
+      expect(forget).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(2_000);
+      await new Promise(r => setImmediate(r)); // let the async connect() body reach makeWASocket
+      expect(forget).toHaveBeenCalledTimes(1);
     } finally {
       jest.useRealTimers();
     }
@@ -8183,6 +8211,252 @@ describe('BaileysAdapter sendSeen + markUnread + deleteChat', () => {
           expect(await adapter.getChats()).toEqual([]);
         },
       );
+      describe('a read while the session is still processing a message Baileys has counted', () => {
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+        const baileys = jest.requireMock('@whiskeysockets/baileys') as {
+          getContentType: jest.Mock;
+          downloadMediaMessage: jest.Mock;
+        };
+        const PHONE_JID = '628111@s.whatsapp.net';
+        const LID_JID = '484848@lid';
+
+        /** Content types as the library names them: the key of the message that says what it is. */
+        beforeEach(() => {
+          baileys.getContentType.mockImplementation((content?: Record<string, unknown>) =>
+            Object.keys(content ?? {}).find(k => k === 'conversation' || k.endsWith('Message')),
+          );
+        });
+        afterEach(() => {
+          baileys.getContentType.mockReset().mockImplementation(() => 'conversation');
+          baileys.downloadMediaMessage
+            .mockReset()
+            .mockImplementation(() => Promise.resolve(streamOf(Buffer.from('IMGDATA'))));
+        });
+
+        /** Waits for `condition` between event-loop turns and fails at the deadline instead of hanging. */
+        const until = async (condition: () => boolean | Promise<boolean>, what: string, ms = 5_000): Promise<void> => {
+          const deadline = Date.now() + ms;
+          while (!(await condition())) {
+            if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+            await new Promise(resolve => setImmediate(resolve));
+          }
+        };
+        const received = (id: string, timestamp: number, message: Record<string, unknown>, jid = PHONE_JID) => ({
+          type: 'notify',
+          messages: [{ key: { remoteJid: jid, fromMe: false, id }, message, messageTimestamp: timestamp }],
+        });
+        const image = { imageMessage: { mimetype: 'image/jpeg' } };
+        /** The next media download stays pending until the function this returns releases it. */
+        const holdDownload = (): (() => void) => {
+          let release!: () => void;
+          baileys.downloadMediaMessage.mockReturnValueOnce(
+            new Promise(resolve => {
+              release = () => resolve(streamOf(Buffer.from('JPEG')));
+            }),
+          );
+          return release;
+        };
+        const downloads = (): number => baileys.downloadMediaMessage.mock.calls.length;
+        const listed = async (adapter: BaileysAdapter, id = '628111@c.us') =>
+          (await adapter.getChats()).find(chat => chat.id === id);
+        const recorded = (adapter: BaileysAdapter, type: string) => async (): Promise<boolean> =>
+          (await listed(adapter))?.lastMessageType === type;
+
+        it('keeps the count of a message that is still downloading', async () => {
+          const adapter = await readyWithMessage(); // M1, a text, is recorded as the newest message received
+          const release = holdDownload();
+          // Baileys flushes the chat update before the message it counts; the message is recorded once its media is in.
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: 1, conversationTimestamp: 1700000030 }]);
+          fakeSock.fire('messages.upsert', received('M2', 1700000030, image));
+          await until(() => downloads() === 1, 'the download of M2');
+
+          expect(await adapter.sendSeen('628111@c.us')).toBe(true); // names M1, the newest the session has recorded
+          expect(fakeSock.readMessages).toHaveBeenCalledWith([{ remoteJid: PHONE_JID, fromMe: false, id: 'M1' }]);
+          release();
+          await until(recorded(adapter, 'image'), 'M2 recorded');
+
+          // M2 was recorded after its download and no receipt named it: it is unread, and the list says so.
+          expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 1 }));
+        });
+
+        it('keeps the count of a message recorded before the read that did not name it', async () => {
+          const adapter = await readyWithMessage();
+          const release = holdDownload();
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: 1, conversationTimestamp: 1700000030 }]);
+          fakeSock.fire('messages.upsert', received('M2', 1700000030, image));
+          await until(() => downloads() === 1, 'the download of M2');
+          release();
+          await until(recorded(adapter, 'image'), 'M2 recorded');
+
+          expect(await adapter.sendSeen('628111@c.us', ['M1'])).toBe(true);
+
+          expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 1 }));
+        });
+
+        it('resets the count when the message still downloading is older than the one the read names', async () => {
+          const adapter = await readyWithMessage();
+          const release = holdDownload();
+          // Baileys counts both at once; the text finishes first, the photo, sent before it, is still downloading.
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: 2, conversationTimestamp: 1700000030 }]);
+          fakeSock.fire('messages.upsert', received('M0', 1700000025, image));
+          fakeSock.fire('messages.upsert', received('M2', 1700000030, { conversation: 'text' }));
+          await until(() => downloads() === 1, 'the download of M0');
+          await until(async () => (await listed(adapter))?.lastMessage === 'text', 'M2 recorded');
+
+          expect(await adapter.sendSeen('628111@c.us', ['M2'])).toBe(true);
+
+          expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 0 }));
+          release();
+          await until(
+            () => fakeStore.put.mock.calls.some(([, stored]) => (stored as { key: { id: string } }).key.id === 'M0'),
+            'M0 stored',
+          );
+          expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 0 }));
+        });
+
+        it('keeps the count through a burst that is still downloading, and resets it for the read of its last message', async () => {
+          const adapter = await readyWithMessage();
+          const releases = [holdDownload(), holdDownload(), holdDownload()];
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: 3, conversationTimestamp: 1700000050 }]);
+          ['B0', 'B1', 'B2'].forEach((id, i) =>
+            fakeSock.fire('messages.upsert', received(id, 1700000030 + i * 10, image)),
+          );
+          await until(() => downloads() === 3, 'the downloads of the burst');
+
+          expect(await adapter.sendSeen('628111@c.us', ['M1'])).toBe(true); // three are still downloading
+          expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 3 }));
+          releases.forEach(release => release());
+          await until(async () => (await listed(adapter))?.lastMessageType === 'image', 'the burst recorded');
+          await until(
+            () =>
+              fakeStore.put.mock.calls.filter(([, stored]) => /^B\d$/.test((stored as { key: { id: string } }).key.id))
+                .length === 3,
+            'the burst stored',
+          );
+
+          expect(await adapter.sendSeen('628111@c.us', ['B0', 'B1', 'B2'])).toBe(true); // names the newest, nothing in flight
+          expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 0 }));
+        });
+
+        it('keeps the count of a message recorded under the lid record while the unread mark was being undone', async () => {
+          const adapter = await readyWithMessage(); // M1 is recorded under the phone and is the newest message received
+          fakeSock.fire('lid-mapping.update', { lid: LID_JID, pn: PHONE_JID });
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: -1, conversationTimestamp: 1700000020 }]);
+          let confirm!: () => void;
+          // Baileys replays an own app-state write as a chat update of the record it was keyed to (the phone), before the
+          // write resolves (appPatch, emitOwnEvents); a live replay is not conditional on the newer messages of the chat.
+          fakeSock.chatModify.mockImplementationOnce(
+            (_change: unknown, jid: string) =>
+              new Promise<void>(resolve => {
+                confirm = () => {
+                  fakeSock.fire('chats.update', [{ id: jid, unreadCount: 0 }]);
+                  resolve();
+                };
+              }),
+          );
+          try {
+            const read = adapter.sendSeen('628111@c.us');
+            await until(() => fakeSock.chatModify.mock.calls.length === 1, 'the write that undoes the mark');
+            expect(fakeSock.readMessages).toHaveBeenCalledTimes(1);
+            // M2 arrives under the contact's lid and is recorded: its count is on the lid record, which no write named.
+            fakeSock.fire('chats.update', [{ id: LID_JID, unreadCount: 1, conversationTimestamp: 1700000030 }]);
+            fakeSock.fire('messages.upsert', received('M2', 1700000030, { conversation: 'again' }, LID_JID));
+            await until(async () => (await listed(adapter, LID_JID))?.lastMessage === 'again', 'M2 recorded');
+            // The list keeps the two ids of the contact as two rows, each with the count of its own record.
+            expect((await listed(adapter))?.unreadCount).toBe(-1);
+            expect((await listed(adapter, LID_JID))?.unreadCount).toBe(1);
+            confirm();
+            expect(await read).toBe(true);
+
+            // M2 was not named by the receipt and is unread: a read that a newer message overtook leaves the count.
+            expect((await listed(adapter))?.unreadCount).toBe(0);
+            expect((await listed(adapter, LID_JID))?.unreadCount).toBe(1);
+          } finally {
+            fakeSock.chatModify.mockReset().mockResolvedValue(undefined);
+          }
+        });
+
+        it('lists the chat unread again for a message recorded while the unread mark was being undone', async () => {
+          const adapter = await readyWithMessage();
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: -1, conversationTimestamp: 1700000020 }]);
+          let confirm!: () => void;
+          fakeSock.chatModify.mockImplementationOnce(
+            (_change: unknown, jid: string) =>
+              new Promise<void>(resolve => {
+                confirm = () => {
+                  fakeSock.fire('chats.update', [{ id: jid, unreadCount: 0 }]); // the replay of the write
+                  resolve();
+                };
+              }),
+          );
+          try {
+            const read = adapter.sendSeen('628111@c.us');
+            await until(() => fakeSock.chatModify.mock.calls.length === 1, 'the write that undoes the mark');
+            fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: 1, conversationTimestamp: 1700000030 }]);
+            fakeSock.fire('messages.upsert', received('M2', 1700000030, { conversation: 'again' }));
+            await until(async () => (await listed(adapter))?.lastMessage === 'again', 'M2 recorded');
+            confirm();
+            expect(await read).toBe(true);
+
+            expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 1 }));
+          } finally {
+            fakeSock.chatModify.mockReset().mockResolvedValue(undefined);
+          }
+        });
+
+        it('keeps the chat unread for a message still downloading when the write that undoes the mark returns', async () => {
+          const adapter = await readyWithMessage();
+          fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: -1, conversationTimestamp: 1700000020 }]);
+          let confirm!: () => void;
+          fakeSock.chatModify.mockImplementationOnce(
+            (_change: unknown, jid: string) =>
+              new Promise<void>(resolve => {
+                confirm = () => {
+                  fakeSock.fire('chats.update', [{ id: jid, unreadCount: 0 }]); // Baileys replays its own write
+                  resolve();
+                };
+              }),
+          );
+          const release = holdDownload();
+          try {
+            const read = adapter.sendSeen('628111@c.us');
+            await until(() => fakeSock.chatModify.mock.calls.length === 1, 'the write that undoes the mark');
+            fakeSock.fire('chats.update', [{ id: PHONE_JID, unreadCount: 1, conversationTimestamp: 1700000030 }]);
+            fakeSock.fire('messages.upsert', received('M2', 1700000030, image));
+            await until(() => downloads() === 1, 'the download of M2');
+            confirm(); // the replay zeroes the record the count landed on, and M2 is still downloading
+            expect(await read).toBe(true);
+
+            expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 1 }));
+            release();
+            await until(recorded(adapter, 'image'), 'M2 recorded');
+            expect(await listed(adapter)).toEqual(expect.objectContaining({ unreadCount: 1 }));
+          } finally {
+            fakeSock.chatModify.mockReset().mockResolvedValue(undefined);
+          }
+        });
+      });
+
+      it.each([
+        ['@c.us', '628111@c.us'],
+        ['@s.whatsapp.net', '628111@s.whatsapp.net'],
+      ])('sendSeen after an API reply to %s acknowledges the received message', async (_l, chatId) => {
+        fakeSock.sendMessage.mockImplementation((jid: string) =>
+          Promise.resolve({
+            key: { id: 'OUT', remoteJid: jid, fromMe: true },
+            message: { extendedTextMessage: { text: 'reply' } },
+            messageTimestamp: 1700000100,
+          }),
+        );
+        const adapter = await readyWithMessage();
+        fakeSock.fire('chats.upsert', [{ id: '628111@s.whatsapp.net' }]);
+        await adapter.sendTextMessage(chatId, 'reply');
+        expect(await adapter.sendSeen(chatId)).toBe(true);
+        expect(fakeSock.readMessages).toHaveBeenCalledWith([
+          { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'M1' },
+        ]);
+        expect(await adapter.getChats()).toEqual([expect.objectContaining({ lastMessage: 'reply' })]);
+      });
 
       it('still applies what else the update carries, a disappearing-messages timer', async () => {
         const adapter = await deletedOnPhone();
@@ -8544,6 +8818,307 @@ describe('BaileysAdapter sendSeen + markUnread + deleteChat', () => {
       await new Promise(resolve => setImmediate(resolve));
       await adapter.archiveChat('120363@g.us', true);
       expect(fakeSock.chatModify).toHaveBeenCalledWith(expect.objectContaining({ archive: true }), '120363@g.us');
+    });
+  });
+
+  it('sendSeen keeps an unread mark listed when WhatsApp refuses the write that undoes it', async () => {
+    const adapter = await readyWithMessage();
+    fakeSock.fire('chats.update', [{ id: '628111@s.whatsapp.net', unreadCount: -1 }]);
+    fakeSock.chatModify.mockRejectedValueOnce(new Error('App state key not present!'));
+    expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+    expect(await adapter.getChats()).toEqual([expect.objectContaining({ unreadCount: -1 })]);
+  });
+
+  describe('an unread mark set by hand that a message received since has replaced in the count', () => {
+    const JID = '628111@s.whatsapp.net';
+    // The chat is marked unread, then M2 arrives: Baileys reports its count on the same field as the mark.
+    const markedThenMessaged = async (): Promise<BaileysAdapter> => {
+      const adapter = await readyWithMessage();
+      fakeSock.fire('chats.update', [{ id: JID, unreadCount: -1 }]);
+      fakeSock.fire('chats.update', [{ id: JID, unreadCount: 1, conversationTimestamp: 1700000030 }]);
+      fakeSock.fire('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: JID, fromMe: false, id: 'M2' },
+            message: { conversation: 'new' },
+            messageTimestamp: 1700000030,
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+      return adapter;
+    };
+    const unread = async (adapter: BaileysAdapter): Promise<number | undefined> =>
+      (await adapter.getChats()).find(chat => chat.id === '628111@c.us')?.unreadCount;
+
+    it('is undone by the read that covers the message, as the mark is still on the account', async () => {
+      const adapter = await markedThenMessaged();
+      expect(await unread(adapter)).toBe(1);
+
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+
+      expect(fakeSock.readMessages).toHaveBeenCalledWith([{ remoteJid: JID, fromMe: false, id: 'M2' }]);
+      expect(fakeSock.chatModify).toHaveBeenCalledWith(
+        {
+          markRead: true,
+          lastMessages: [{ key: { remoteJid: JID, fromMe: false, id: 'M2' }, messageTimestamp: 1700000030 }],
+        },
+        JID,
+      );
+      expect(await unread(adapter)).toBe(0);
+    });
+
+    it('lists the chat marked unread again when WhatsApp refuses the write that undoes it', async () => {
+      const adapter = await markedThenMessaged();
+      fakeSock.chatModify.mockRejectedValueOnce(new Error('App state key not present!'));
+
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+
+      expect(await unread(adapter)).toBe(-1);
+      // The next read tries the write again.
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+      expect(fakeSock.chatModify).toHaveBeenCalledTimes(2);
+      expect(await unread(adapter)).toBe(0);
+    });
+
+    it('is forgotten once the phone reads the chat', async () => {
+      const adapter = await markedThenMessaged();
+      fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]); // the read on the phone, synced
+      fakeSock.fire('chats.update', [{ id: JID, unreadCount: 1, conversationTimestamp: 1700000040 }]);
+      fakeSock.fire('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: JID, fromMe: false, id: 'M3' },
+            message: { conversation: 'later' },
+            messageTimestamp: 1700000040,
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+
+      expect(fakeSock.chatModify).not.toHaveBeenCalled();
+      expect(await unread(adapter)).toBe(0);
+    });
+
+    it('stays for a read that does not cover the message', async () => {
+      const adapter = await markedThenMessaged();
+
+      expect(await adapter.sendSeen('628111@c.us', ['M1'])).toBe(true); // the older message only
+
+      expect(fakeSock.chatModify).not.toHaveBeenCalled();
+      expect(await unread(adapter)).toBe(1);
+      // The read that covers M2 still finds the mark.
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+      expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+    });
+
+    // Baileys replays its own write as a count of zero, and a replay still held in its event buffer reaches the
+    // session after the write has resolved: until then the record holds the count of what arrived meanwhile.
+    it('keeps the count of messages that arrived during the write while its replay has not reached the session', async () => {
+      const adapter = await markedThenMessaged();
+      let confirm!: () => void;
+      fakeSock.chatModify.mockImplementationOnce(() => new Promise<void>(resolve => (confirm = resolve)));
+      try {
+        const read = adapter.sendSeen('628111@c.us');
+        for (let turn = 0; turn < 50 && !fakeSock.chatModify.mock.calls.length; turn++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+        // Three more arrive on the record the mark was on, and the write they did not see is confirmed.
+        fakeSock.fire('chats.update', [{ id: JID, unreadCount: 3, conversationTimestamp: 1700000050 }]);
+        fakeSock.fire('messages.upsert', {
+          type: 'notify',
+          messages: [
+            {
+              key: { remoteJid: JID, fromMe: false, id: 'M5' },
+              message: { conversation: 'more' },
+              messageTimestamp: 1700000050,
+            },
+          ],
+        });
+        await new Promise(r => setImmediate(r));
+        confirm();
+        expect(await read).toBe(true);
+
+        expect(await unread(adapter)).toBe(3);
+        // The mark is gone with the write: the read that covers them sends no second one.
+        expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+        expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+        expect(await unread(adapter)).toBe(0);
+      } finally {
+        fakeSock.chatModify.mockReset().mockResolvedValue(undefined);
+      }
+    });
+
+    // The replay of the write is a count of zero that the library's event buffer can hold until it flushes, after the read
+    // has returned. The count of a message that arrived while the write was out is not what the write covers.
+    describe('when the replay of the write reaches the session after the read returned', () => {
+      afterEach(() => {
+        fakeSock.chatModify.mockReset().mockResolvedValue(undefined);
+        fakeSock.ev.isBuffering.mockReturnValue(false);
+      });
+
+      /** A read whose write is still out when three more messages arrive; the write is then confirmed. */
+      const readWithMessagesArriving = async (adapter: BaileysAdapter, held: boolean): Promise<void> => {
+        fakeSock.ev.isBuffering.mockReturnValue(held);
+        let confirm!: () => void;
+        fakeSock.chatModify.mockImplementationOnce(() => new Promise<void>(resolve => (confirm = resolve)));
+        const read = adapter.sendSeen('628111@c.us');
+        for (let turn = 0; turn < 50 && !fakeSock.chatModify.mock.calls.length; turn++) {
+          await new Promise(r => setImmediate(r));
+        }
+        expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+        fakeSock.fire('chats.update', [{ id: JID, unreadCount: 3, conversationTimestamp: 1700000050 }]);
+        fakeSock.fire('messages.upsert', {
+          type: 'notify',
+          messages: [
+            {
+              key: { remoteJid: JID, fromMe: false, id: 'M5' },
+              message: { conversation: 'more' },
+              messageTimestamp: 1700000050,
+            },
+          ],
+        });
+        await new Promise(r => setImmediate(r));
+        confirm();
+        expect(await read).toBe(true);
+        expect(await unread(adapter)).toBe(3);
+      };
+
+      it('keeps the count of what arrived while the write was out, where the buffer held the replay', async () => {
+        const adapter = await markedThenMessaged();
+        await readWithMessagesArriving(adapter, true);
+
+        fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]); // the buffer flushes
+
+        expect(await unread(adapter)).toBe(3);
+        // The read that covers them sends no second write: the first one took the mark.
+        expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+        expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+        expect(await unread(adapter)).toBe(0);
+      });
+
+      it('takes the zero a read on the phone brings later for what it is', async () => {
+        const adapter = await markedThenMessaged();
+        await readWithMessagesArriving(adapter, true);
+        fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]); // the replay
+        expect(await unread(adapter)).toBe(3);
+
+        fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]); // the account reads them on its phone
+
+        expect(await unread(adapter)).toBe(0);
+      });
+
+      // A write WhatsApp confirms only after the request budget is replayed by Baileys when nothing holds it any more.
+      it('clears that count when no buffer held the replay, as a zero Baileys delivers late does', async () => {
+        const adapter = await markedThenMessaged();
+        await readWithMessagesArriving(adapter, false);
+
+        fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]);
+
+        expect(await unread(adapter)).toBe(0);
+      });
+
+      // The library sums a contact's pin into the held replay and hands over one update, of the pin, with a count of one.
+      // The filter for a message that is none of its own takes the count out, but that update is the replay, delivered.
+      describe('when a pin was summed into the replay', () => {
+        const summed = (extra: Record<string, unknown> = {}) => [
+          {
+            id: JID,
+            unreadCount: 1,
+            conversationTimestamp: 1700000060,
+            messages: [
+              { message: { key: { remoteJid: JID, fromMe: false, id: 'P1' }, message: { pinInChatMessage: {} } } },
+            ],
+            ...extra,
+          },
+        ];
+        const getContentType = () =>
+          jest.requireMock<Record<string, jest.Mock>>('@whiskeysockets/baileys').getContentType;
+        beforeEach(() => getContentType().mockImplementation(realGetContentType));
+        afterEach(() => getContentType().mockImplementation(() => 'conversation'));
+
+        it.each([
+          ['carries nothing else', {}],
+          ['also carries the unarchive of the account', { archived: false }],
+        ])('lists a read made on the phone later as read when the update %s', async (_what, extra) => {
+          const adapter = await markedThenMessaged();
+          await readWithMessagesArriving(adapter, true);
+
+          fakeSock.fire('chats.update', summed(extra));
+          expect(await unread(adapter)).toBe(3);
+          fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]); // the account reads them on its phone
+
+          expect(await unread(adapter)).toBe(0);
+        });
+
+        it('leaves the wait for the replay in place when the update names no chat', async () => {
+          const adapter = await markedThenMessaged();
+          await readWithMessagesArriving(adapter, true);
+
+          fakeSock.fire('chats.update', [{ ...summed()[0], id: undefined }]);
+          fakeSock.fire('chats.update', [{ id: JID, unreadCount: 0 }]); // the replay
+
+          expect(await unread(adapter)).toBe(3);
+        });
+      });
+    });
+
+    it('is kept by a second message', async () => {
+      const adapter = await markedThenMessaged();
+      fakeSock.fire('chats.update', [{ id: JID, unreadCount: 1, conversationTimestamp: 1700000040 }]);
+      fakeSock.fire('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { remoteJid: JID, fromMe: false, id: 'M3' },
+            message: { conversation: 'another' },
+            messageTimestamp: 1700000040,
+          },
+        ],
+      });
+      await new Promise(r => setImmediate(r));
+
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+
+      expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+      expect(await unread(adapter)).toBe(0);
+    });
+
+    // A chat decoded from a history sync is a protobuf object: where the wire held no count it has no
+    // `unreadCount` of its own and answers null from its prototype. It says nothing about the count or the mark.
+    it.each(['chats.upsert', 'messaging-history.set'])(
+      'is kept when %s delivers the chat with no count of its own',
+      async event => {
+        const adapter = await markedThenMessaged();
+        const decoded = Object.assign(Object.create({ unreadCount: null }) as Record<string, unknown>, {
+          id: JID,
+          name: 'From history',
+        });
+        fakeSock.fire(event, event === 'chats.upsert' ? [decoded] : { chats: [decoded], contacts: [], messages: [] });
+        await new Promise(r => setImmediate(r));
+        expect(await unread(adapter)).toBe(1);
+
+        expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+
+        expect(fakeSock.chatModify).toHaveBeenCalledTimes(1);
+        expect(await unread(adapter)).toBe(0);
+      },
+    );
+
+    // Baileys writes an own `unreadCount: undefined` where a sync cancelled a mark inside one batch.
+    it('is forgotten when an update carries a count of undefined', async () => {
+      const adapter = await markedThenMessaged();
+      fakeSock.fire('chats.update', [{ id: JID, unreadCount: undefined }]);
+
+      expect(await adapter.sendSeen('628111@c.us')).toBe(true);
+
+      expect(fakeSock.chatModify).not.toHaveBeenCalled();
+      expect(await unread(adapter)).toBe(0);
     });
   });
 });

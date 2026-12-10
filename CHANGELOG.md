@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: a chat list preview no longer takes an edit or delete sent by someone other than the message's author (a group delete from any member still counts), stays cleared when an edit reaches a message already deleted for everyone, and keeps the `@lid` and phone previews of one chat in step when a live edit or delete names the chat under the other id (upstream 0.27).
 - Baileys: a disappearing-timer change made while a chat is deleted is applied, a history record or message older than the change no longer sets the timer back, two chats of a recycled number keep their own timers, and a send to a phone mapped to more than one lid carries no timer (upstream 0.27).
 - Baileys: a contact lookup no longer answers with a contact of another identity kind that shares the same digits (upstream 0.26).
+- Baileys: `POST chats/read` keeps the unread count of a message that overtook the read, whether the session recorded it already or is still processing it, and resets the counts in the turn that judged them; the write undoing a mark set by hand clears only the marks (upstream 0.31).
+- Baileys: an unread mark set by hand that a message received since replaced in the count is still undone by the read that covers the message, also after a history sync; a mark WhatsApp refuses to undo lists the chat with `-1` again (upstream 0.31).
+- Baileys: the replay of the session's own mark-read write that the event buffer delivers after the read returned no longer clears the count of a message that arrived meanwhile; the wait for it ends with the socket, or when the replay is dropped as a non-content message's count (upstream 0.31).
+- Baileys: a pin, mute, archive, read mark or timer synced under a chat's other spelling (`@lid` or phone) goes to the row the chat is listed under instead of adding a second row at the epoch, and the unarchive pair Baileys adds for a message creates no row under another spelling (upstream 0.31).
 
 ### Security
 

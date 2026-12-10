@@ -34,6 +34,13 @@ function unarchivesOnly(update: Partial<Chat>): boolean {
 }
 
 /**
+ * How long the session waits for the replay of its own mark-read write after the write returned: longer than the 30 s
+ * after which Baileys' event buffer delivers whatever it holds (BUFFER_TIMEOUT_MS in Utils/event-buffer.js), so a replay
+ * the buffer held has arrived by then. A note nothing consumed lapses with it.
+ */
+const READ_ECHO_WINDOW_MS = 35_000;
+
+/**
  * Insertion-ordered Map with an LRU cap, the same discipline as LidMappingStoreService: a read or
  * write re-inserts the key at the most-recent end, and a set evicts the least-recently-used entry
  * while over `max`. `max = 0` means unbounded.
@@ -92,8 +99,17 @@ class LruMap<K, V> {
     return this.map.has(key);
   }
 
+  get size(): number {
+    return this.map.size;
+  }
+
   delete(key: K): void {
     this.drop(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.unpinned = 0;
   }
 
   get(key: K): V | undefined {
@@ -233,9 +249,16 @@ function mergeContactTwins(a: ContactTwin, b: ContactTwin): ContactTwin {
  * the raw and neutral JID (two entries per chat), so its cap is doubled to cover the same number of
  * chats.
  */
+/**
+ * A chat record as this store keeps it. `markCovered` says the record carried an unread mark set by hand when a
+ * message's count replaced it: Baileys reports the mark as a negative count and a new message as a positive one, on
+ * the same field, while the account still holds the mark.
+ */
+type StoredChat = Chat & { markCovered?: boolean };
+
 export class BaileysSessionStore {
   private readonly contacts: LruMap<string, BaileysContact>;
-  private readonly chats: LruMap<string, Chat>;
+  private readonly chats: LruMap<string, StoredChat>;
   private readonly lastMessages: LruMap<string, LastMessage>;
   /**
    * The newest stored message of each chat, under the same keys as {@link lastMessages}, seeded once
@@ -279,6 +302,11 @@ export class BaileysSessionStore {
    * tells whether the message came after the deletion (see {@link recordMessage}).
    */
   private readonly heldChatUpdates: LruMap<string, { mark: DeletionMark; chatId: string; update: Partial<Chat> }>;
+  /**
+   * The chats whose mark-read write the session has confirmed while Baileys' event buffer holds its replay, by the jid
+   * the write was keyed to, with the time (epoch ms) until which that replay is awaited. See {@link expectReadEcho}.
+   */
+  private readonly readEchoes: LruMap<string, number>;
 
   /**
    * @param lidStore       optional persisted, cross-session lid->phone table that backs resolution beyond
@@ -312,6 +340,7 @@ export class BaileysSessionStore {
     this.timerSetAt = new LruMap(maxEntries * 2);
     this.deletionMarks = new LruMap(maxEntries);
     this.heldChatUpdates = new LruMap(maxEntries);
+    this.readEchoes = new LruMap(maxEntries);
   }
 
   upsertContacts(records: Partial<BaileysContact>[] = []): void {
@@ -411,9 +440,10 @@ export class BaileysSessionStore {
   }
 
   upsertChats(records: Partial<Chat>[] = []): void {
-    // A phone's twins come from a walk of every lid mapping, and a history chunk can carry thousands of chats
-    // with a timer: their timer keys read one index of the mappings, built for the batch (the loop adds none).
-    const lidIndex = records.some(c => Object.hasOwn(c, 'ephemeralExpiration')) ? this.lidKeysByPhone() : undefined;
+    // A phone's twins come from a walk of every lid mapping, and a history chunk or an app-state sync can carry thousands
+    // of chats with a timer or a state alone: their twins read one index of the mappings, built once for the batch (the
+    // loop adds none).
+    let lidIndex = records.some(c => Object.hasOwn(c, 'ephemeralExpiration')) ? this.lidKeysByPhone() : undefined;
     for (const record of records) {
       const r = this.withoutStaleTimer(record, lidIndex);
       if (!r.id) {
@@ -435,19 +465,73 @@ export class BaileysSessionStore {
         }
         continue;
       }
-      // Baileys adds this pair to the update of a counted message, and to a plain reaction to the account's own
-      // message, when the account unarchives on a new message. It names no time and no message, so it proves no
-      // chat: a chat this session holds no record of would get a row at the epoch. Whatever state it carries still
-      // goes to a chat that has a persisted row, which a contact's message unarchives as it always has.
-      if (unarchivesOnly(r) && !this.chatTwins(r.id).some(k => this.chats.has(k))) {
+      // An update that names no time and no message proves no chat: a pin, mute, archive, read mark or timer synced
+      // under the other spelling of a chat listed under one would be a second row at the epoch, so it goes to that
+      // chat. The pair Baileys adds to the update of a counted message, and to a plain reaction to the account's own
+      // message, when the account unarchives on a new message, creates no record for a chat listed under no spelling;
+      // whatever state it carries still goes to a chat that has a persisted row, which a contact's message unarchives.
+      const namesNoChat =
+        !this.chats.has(r.id) &&
+        !this.toUnixSeconds(r.conversationTimestamp) &&
+        !r.messages?.length &&
+        Object.keys(r).some(field => field !== 'id' && field !== 'conditional');
+      if (namesNoChat) lidIndex ??= this.lidKeysByPhone();
+      const key = namesNoChat ? (this.listedTwin(r.id, lidIndex) ?? (unarchivesOnly(r) ? undefined : r.id)) : r.id;
+      if (!key) {
         this.persistChatState(r.id, r);
         continue;
       }
-      const existing = this.chats.get(r.id) ?? { id: r.id };
-      this.chats.set(r.id, { ...existing, ...r });
-      this.persistChatState(r.id, r);
-      this.applyChatTimer(r.id, r, lidIndex);
+      const existing: StoredChat = this.chats.get(key) ?? { id: key };
+      const applied = this.withoutReadEcho(r, existing);
+      // A count that replaces a mark set by hand leaves the mark on the account: the record remembers it, so the
+      // read that covers the message undoes the mark as well. Any other count the update carries (a read or a mark
+      // synced from the phone, or the `undefined` Baileys writes where a sync cancelled a mark) says how the chat
+      // stands now. Only a count the update carries itself is one: a chat decoded from a history sync answers
+      // `null` from its prototype when the wire held none, and the merge below copies own keys alone.
+      const markCovered = Object.hasOwn(applied, 'unreadCount')
+        ? (applied.unreadCount ?? 0) > 0 && ((existing.unreadCount ?? 0) < 0 || existing.markCovered === true)
+        : existing.markCovered;
+      this.chats.set(key, { ...existing, ...applied, id: key, ...(markCovered === undefined ? {} : { markCovered }) });
+      this.persistChatState(r.id, applied);
+      this.applyChatTimer(r.id, applied, lidIndex);
     }
+  }
+
+  /**
+   * The other spelling a chat is listed under ({@link listChats}): its most recently active record, else one with a
+   * preview, else the state key of a persisted state. A phone mapped to more than one lid is no one chat's
+   * ({@link timerKeys}).
+   */
+  private listedTwin(chatId: string, lidIndex?: Map<string, string[]>): string | undefined {
+    const twins = [...this.timerKeys(chatId, lidIndex)].filter(key => key !== chatId);
+    const time = (key: string) => this.toUnixSeconds(this.chats.get(key)?.conversationTimestamp);
+    const state = this.stateKey(chatId);
+    const persisted = state !== chatId && this.sessionId && this.chatStateStore?.get(this.sessionId, state);
+    return (
+      twins.filter(key => this.chats.has(key)).sort((a, b) => time(b) - time(a))[0] ??
+      twins.find(key => this.lastMessages.has(key) || this.storedPreviews.has(key)) ??
+      (persisted ? state : undefined)
+    );
+  }
+
+  /**
+   * The update without the zero Baileys replays for the session's own mark-read write, when that zero came after the
+   * read had returned (see {@link expectReadEcho}) and would wipe a count the write never covered: it was raised after
+   * the read reset the counts, and the write's range stops short of it. The first count the chat reports after the
+   * write stands for the replay, whichever it is: a zero ends the wait here, and a count the library added the replay
+   * to (it sums the counts of one flush) is the replay already. Whatever else the update carries still applies. The key
+   * is taken out of a copy, never set to `undefined`, which is how a cancelled mark reads.
+   */
+  private withoutReadEcho(r: Partial<Chat>, existing: StoredChat): Partial<Chat> {
+    const id = r.id;
+    if (!id || !this.readEchoes.size || !Object.hasOwn(r, 'unreadCount')) return r;
+    const until = this.readEchoes.get(id);
+    if (until === undefined) return r;
+    this.readEchoes.delete(id);
+    if (until <= Date.now() || r.unreadCount !== 0 || (existing.unreadCount ?? 0) <= 0) return r;
+    const kept = { ...r };
+    delete kept.unreadCount;
+    return kept;
   }
 
   /**
@@ -1070,10 +1154,13 @@ export class BaileysSessionStore {
     }
     // A new engine starts with no chats (see the class comment), but a chat with a persisted state is
     // known to exist, unless the row marks its deletion. So it is listed before its next message arrives.
+    // The row sits under the chat's state key, the phone of a chat that can be listed under its lid, whose
+    // row reads it: listed under any spelling, the chat takes no second row for it.
     if (this.chatStateStore && this.sessionId) {
       for (const chatId of this.chatStateStore.chatIds(this.sessionId)) {
         const id = this.toNeutralJid(chatId);
-        if (!byId.has(id)) byId.set(id, [{ id: chatId }]);
+        if (byId.has(id) || this.chatTwins(chatId, lidIndex).some(key => byId.has(this.toNeutralJid(key)))) continue;
+        byId.set(id, [{ id: chatId }]);
       }
     }
     return [...byId].flatMap(([id, records]) => this.toNeutralChat(id, records, previews.get(id), lidIndex) ?? []);
@@ -1101,9 +1188,34 @@ export class BaileysSessionStore {
     return m ? { key: m.key, timestamp: m.timestamp } : null;
   }
 
-  /** Whether the chat carries an unread mark set by hand, which WhatsApp syncs as a negative count. */
+  /**
+   * Whether a message of `received` would be the newest the chat has received once recorded: one of the chat under
+   * any spelling of it that follows the newest recorded, by timestamp and, within a second, by the order observed
+   * (the rule {@link recordMessage} applies). A repeat delivery of the newest recorded does not.
+   */
+  followsLastInbound(
+    chatId: string,
+    received: ReadonlyArray<{ chatJid: string; id: string; timestamp: number; order: number }>,
+  ): boolean {
+    const newest = this.newestAcrossTwins(this.lastInbound, chatId);
+    const chats = new Set([this.chatKey(chatId), ...this.chatTwins(chatId)]);
+    return received.some(
+      m =>
+        chats.has(this.toEngineJid(m.chatJid)) &&
+        m.id !== newest?.key.id &&
+        (!newest || m.timestamp > newest.timestamp || (m.timestamp === newest.timestamp && m.order > newest.order)),
+    );
+  }
+
+  /**
+   * Whether the chat carries an unread mark set by hand, which WhatsApp syncs as a negative count, also when the
+   * count of a message received since has taken its place in the record.
+   */
   isMarkedUnread(chatId: string): boolean {
-    return [...new Set(this.chatTwins(chatId))].some(key => (this.chats.get(key)?.unreadCount ?? 0) < 0);
+    return [...new Set(this.chatTwins(chatId))].some(key => {
+      const chat = this.chats.get(key);
+      return (chat?.unreadCount ?? 0) < 0 || chat?.markCovered === true;
+    });
   }
 
   /**
@@ -1113,14 +1225,62 @@ export class BaileysSessionStore {
    * (see {@link isMarkedUnread}) is not a count and is left alone; `marks` clears the marks instead, and
    * nothing else, once the write that undoes them was confirmed: Baileys then clears the mark on the record
    * that write was keyed to, and a twin record that kept it would have every later read undo the mark again.
-   * A message that arrived while the write was out has a count, which the write did not cover.
+   * A message that arrived while the write was out has a count, which the write did not cover. A count that had
+   * replaced a mark gives the mark back when it is reset: the chat is marked unread until the write undoes it.
    */
   clearUnread(chatId: string, marks = false): void {
     for (const key of new Set(this.chatTwins(chatId))) {
       const chat = this.chats.get(key);
-      const count = chat?.unreadCount ?? 0;
-      if (chat && (marks ? count < 0 : count > 0)) this.chats.set(key, { ...chat, unreadCount: 0 });
+      if (!chat) continue;
+      const count = chat.unreadCount ?? 0;
+      if (marks) {
+        if (count < 0 || chat.markCovered) {
+          this.chats.set(key, { ...chat, unreadCount: Math.max(count, 0), markCovered: false });
+        }
+      } else if (count > 0) {
+        this.chats.set(key, { ...chat, unreadCount: chat.markCovered ? -1 : 0, markCovered: false });
+      }
     }
+  }
+
+  /**
+   * The session confirmed a mark-read write keyed `jid` while Baileys' event buffer holds the replay of that write: the
+   * zero it carries reaches {@link upsertChats} after the read has returned, and a count raised before the write's resync
+   * opened the buffer would be wiped by it. Noted until the replay is due (the first count the chat reports next) or
+   * {@link READ_ECHO_WINDOW_MS} has passed. A write with no replay held is not noted: its zero was applied before the
+   * read returned, where {@link keepUnread} repairs it.
+   */
+  expectReadEcho(jid: string): void {
+    this.readEchoes.set(jid, Date.now() + READ_ECHO_WINDOW_MS);
+  }
+
+  /**
+   * The chat reported a count that never reaches {@link upsertChats}: the filter for a message that is none of its own
+   * took it out, and the library had summed the held replay into it. That count is the replay, so the wait is over.
+   */
+  endReadEcho(jid: string): void {
+    this.readEchoes.delete(jid);
+  }
+
+  /** Forget every note: the socket that held the replays is gone, and its event buffer with them. */
+  dropReadEchoes(): void {
+    this.readEchoes.clear();
+  }
+
+  /**
+   * List the chat unread again, after a message the read did not name had been counted. Baileys replays an
+   * own write to the app state as a chat update with a count of zero, on the record the write was keyed to,
+   * which is also the record such a message may have been counted on. Where every record of the chat reads zero,
+   * one is set on the most recently active, the record the listing takes the count from, to 1: the count
+   * Baileys reports is an increment, not a total. A record that holds a count or a mark is left as it is.
+   */
+  keepUnread(chatId: string): void {
+    const records = [...new Set(this.chatTwins(chatId))].flatMap(key => this.chats.get(key) ?? []);
+    if (records.some(chat => chat.unreadCount)) return;
+    const [latest] = records.sort(
+      (a, b) => this.toUnixSeconds(b.conversationTimestamp) - this.toUnixSeconds(a.conversationTimestamp),
+    );
+    if (latest?.id) this.chats.set(latest.id, { ...latest, unreadCount: 1 });
   }
 
   /**
