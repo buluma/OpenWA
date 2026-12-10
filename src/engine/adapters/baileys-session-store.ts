@@ -4,7 +4,7 @@ import { chatKind, parseWaId, toNeutralJid as canonicalizeWaId, userPart } from 
 import type { LidMappingStore } from '../identity/lid-mapping-store.service';
 import { mergeTwinStates, type ChatStateStore, type ChatStateValue } from './baileys-chat-state-store.service';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
-import { baileysChatJid } from './baileys-message-mapper';
+import { baileysChatJid, baileysMessageText } from './baileys-message-mapper';
 import type { StoredChatPreview } from './baileys-stored-chat-previews.service';
 
 interface LastMessage {
@@ -263,6 +263,11 @@ export class BaileysSessionStore {
    */
   private readonly ephemeralByChat: LruMap<string, number>;
   /**
+   * When the timer {@link ephemeralByChat} holds was set, as the chat update that applied it reported it
+   * (`ephemeralSettingTimestamp`, epoch seconds), under the same keys. Kept across a deletion like the timer.
+   */
+  private readonly timerSetAt: LruMap<string, number>;
+  /**
    * The chat deletions this process saw, under every spelling. The chat-state store writes the mark on its
    * own queue, so a message recorded before the write lands is judged against this copy, and a mark a newer
    * message cleared stays cleared here while the store's forget is still on its way.
@@ -304,6 +309,7 @@ export class BaileysSessionStore {
     this.lidToPn = new LruMap(maxEntries);
     // Double-keyed (raw + neutral JID per chat), so it needs two slots per chat to cover the same span.
     this.ephemeralByChat = new LruMap(maxEntries * 2);
+    this.timerSetAt = new LruMap(maxEntries * 2);
     this.deletionMarks = new LruMap(maxEntries);
     this.heldChatUpdates = new LruMap(maxEntries);
   }
@@ -405,7 +411,11 @@ export class BaileysSessionStore {
   }
 
   upsertChats(records: Partial<Chat>[] = []): void {
-    for (const r of records) {
+    // A phone's twins come from a walk of every lid mapping, and a history chunk can carry thousands of chats
+    // with a timer: their timer keys read one index of the mappings, built for the batch (the loop adds none).
+    const lidIndex = records.some(c => Object.hasOwn(c, 'ephemeralExpiration')) ? this.lidKeysByPhone() : undefined;
+    for (const record of records) {
+      const r = this.withoutStaleTimer(record, lidIndex);
       if (!r.id) {
         continue;
       }
@@ -414,6 +424,9 @@ export class BaileysSessionStore {
       // an archive or pin made ahead of it. Kept, either would show on the chat a later message re-creates.
       const timestamp = this.toUnixSeconds(r.conversationTimestamp);
       if (this.stillDeleted(r.id, timestamp)) {
+        // Except its disappearing timer, which WhatsApp keeps across a deletion, as this store does: a timer
+        // turned off while the chat is deleted comes with no message. A held update's timer is applied now.
+        this.applyChatTimer(r.id, r, lidIndex);
         // The update of a message from the deletion's own second waits for that message's record.
         const messageId = r.messages?.[0]?.message?.key?.id;
         const mark = messageId ? this.deletionMark(this.markKeys(r.id)) : undefined;
@@ -433,24 +446,76 @@ export class BaileysSessionStore {
       const existing = this.chats.get(r.id) ?? { id: r.id };
       this.chats.set(r.id, { ...existing, ...r });
       this.persistChatState(r.id, r);
-      // A timer the chat itself reports (Baileys emits the EPHEMERAL_SETTING change as chats.update) is
-      // newer than the one learned from messages, and turning the timer off produces no stamped message
-      // that could clear it. Own key only, as in persistChatState: history-sync proto defaults are not news.
-      // Every twin: own sends cache the timer under the phone spelling of a chat Baileys keys by its lid,
-      // and a twin chat record would otherwise serve the old timer from the getEphemeralExpiration fallback.
-      if (Object.hasOwn(r, 'ephemeralExpiration')) {
-        const exp = r.ephemeralExpiration;
-        for (const key of new Set(this.chatTwins(r.id).flatMap(k => [k, this.toNeutralJid(k)]))) {
-          if (typeof exp === 'number' && exp > 0) {
-            this.ephemeralByChat.set(key, exp);
-          } else {
-            this.ephemeralByChat.delete(key);
-          }
-          const twin = key === r.id ? undefined : this.chats.get(key);
-          if (twin) this.chats.set(key, { ...twin, ephemeralExpiration: exp });
-        }
-      }
+      this.applyChatTimer(r.id, r, lidIndex);
     }
+  }
+
+  /**
+   * A timer the chat itself reports (Baileys emits the EPHEMERAL_SETTING change as chats.update) is
+   * newer than the one learned from messages, and turning the timer off produces no stamped message
+   * that could clear it. Own key only, as in persistChatState: history-sync proto defaults are not news.
+   * Every twin: own sends cache the timer under the phone spelling of a chat Baileys keys by its lid,
+   * and a twin chat record would otherwise serve the old timer from the getEphemeralExpiration fallback.
+   * Only the cache and twin records that exist are written: no record is created and nothing persisted.
+   */
+  private applyChatTimer(chatId: string, r: Partial<Chat>, lidIndex?: Map<string, string[]>): void {
+    if (!Object.hasOwn(r, 'ephemeralExpiration')) return;
+    const exp = r.ephemeralExpiration;
+    const setAt = this.toUnixSeconds(r.ephemeralSettingTimestamp);
+    for (const key of this.timerKeys(chatId, lidIndex)) {
+      if (typeof exp === 'number' && exp > 0) {
+        this.ephemeralByChat.set(key, exp);
+      } else {
+        this.ephemeralByChat.delete(key);
+      }
+      if (setAt) this.timerSetAt.set(key, setAt);
+      const twin = key === chatId ? undefined : this.chats.get(key);
+      if (twin) this.chats.set(key, { ...twin, ephemeralExpiration: exp });
+    }
+  }
+
+  /**
+   * The keys a chat's timer is cached, compared and read under: every twin, raw and neutral. A phone the cache
+   * maps to more than one lid (a recycled number) belongs to no one chat, and through it one holder's timer would
+   * be read, compared and written as the other's, so then only the chat's own spellings are used.
+   */
+  private timerKeys(chatId: string, lidIndex?: Map<string, string[]>): Set<string> {
+    const twins = this.chatTwins(chatId, lidIndex);
+    const own = parseWaId(chatId);
+    const keys = this.phoneOfManyLids(twins, lidIndex)
+      ? twins.filter(k => {
+          const id = parseWaId(k);
+          return id.kind === own.kind && id.userPart === own.userPart;
+        })
+      : twins;
+    return new Set(keys.flatMap(k => [k, this.toNeutralJid(k)]));
+  }
+
+  /** Whether the cache maps the phone among a chat's twins (its own number, or its lid's) to more than one lid. */
+  private phoneOfManyLids(twins: string[], lidIndex?: Map<string, string[]>): boolean {
+    const phone = twins.find(k => parseWaId(k).kind === 'user');
+    if (!phone) return false;
+    const lids = new Set(
+      this.chatTwins(phone, lidIndex)
+        .map(k => parseWaId(k))
+        .flatMap(id => (id.kind === 'lid' ? [id.userPart] : [])),
+    );
+    return lids.size > 1;
+  }
+
+  /**
+   * The update without its timer when it reports a setting older than the one applied for the chat: a history
+   * record snapshotted before the timer changed can arrive after the change, also once the chat is deleted. An
+   * update that names no setting time is taken as before. A copy, so the library's event payload is untouched.
+   */
+  private withoutStaleTimer(r: Partial<Chat>, lidIndex?: Map<string, string[]>): Partial<Chat> {
+    const setAt = this.toUnixSeconds(r.ephemeralSettingTimestamp);
+    if (!r.id || !setAt || !Object.hasOwn(r, 'ephemeralExpiration')) return r;
+    if (![...this.timerKeys(r.id, lidIndex)].some(k => (this.timerSetAt.get(k) ?? 0) > setAt)) return r;
+    const kept = { ...r };
+    delete kept.ephemeralExpiration;
+    delete kept.ephemeralSettingTimestamp;
+    return kept;
   }
 
   /**
@@ -695,7 +760,7 @@ export class BaileysSessionStore {
       const { mark, chatId, update } = held;
       if (mark.cleared && order > mark.order && this.deletionMark(this.markKeys(chatId)) === mark) {
         if (this.chatTwins(chatId).some(k => this.chats.has(k))) {
-          this.chats.set(chatId, { ...update, ...this.chats.get(chatId) });
+          this.chats.set(chatId, { ...this.withoutStaleTimer(update), ...this.chats.get(chatId) });
         } else {
           this.upsertChats([update]);
         }
@@ -718,7 +783,9 @@ export class BaileysSessionStore {
     ) {
       return; // keep the newest
     }
-    const text = msg.message?.conversation ?? msg.message?.extendedTextMessage?.text ?? '';
+    // The text the message was announced with: inside a disappearing chat's or a view-once envelope, and a
+    // photo's, video's or document's caption. A deleted message previews nothing, whatever it held.
+    const text = type === 'revoked' ? '' : baileysMessageText(msg.message);
     this.lastMessages.set(key, { key: msg.key, timestamp, text, type, order });
   }
 
@@ -734,14 +801,39 @@ export class BaileysSessionStore {
   /**
    * Refresh the chat preview when (and only when) the edited message is still the latest message in
    * that chat. Editing an older message must not replace the preview or reorder the conversation. The
-   * preview may sit on any twin of the chat, the one the listing reads included, so each is checked.
+   * preview is checked under `chatId` and its engine form and, when `accept` is given for a phone chat,
+   * under any lid chat whose preview is this message; a caller that knows other twins passes each one.
+   * `accept`, when given, judges the key the preview holds: a change it refuses leaves the preview alone.
    */
-  recordMessageEdit(chatId: string, messageId: string, text: string, type?: MessageType): void {
+  recordMessageEdit(
+    chatId: string,
+    messageId: string,
+    text: string,
+    type?: MessageType,
+    accept?: (key: WAMessageKey) => boolean,
+  ): void {
     if (!messageId) return;
+    const targets = new Set([chatId, this.toEngineJid(chatId)]);
+    if (accept && parseWaId(chatId).kind === 'user') {
+      // Only a preview whose own message sits in a lid chat: `accept` judges the chat of exactly those, and a
+      // received broadcast-list message previews under its sender's lid with the list as its remoteJid.
+      for (const [key, existing] of [...this.lastMessages.entries(), ...this.storedPreviews.entries()]) {
+        if (
+          existing.key.id === messageId &&
+          parseWaId(key).kind === 'lid' &&
+          parseWaId(existing.key.remoteJid ?? '').kind === 'lid'
+        ) {
+          targets.add(key);
+        }
+      }
+    }
     for (const previews of [this.lastMessages, this.storedPreviews]) {
-      for (const key of new Set([chatId, this.toEngineJid(chatId)])) {
+      for (const key of targets) {
         const existing = previews.get(key);
-        if (existing?.key.id === messageId) previews.set(key, { ...existing, text, type: type ?? existing.type });
+        // A delete is final: an edit that reaches the preview afterwards must not bring the deleted text back.
+        if (existing?.type === 'revoked' && type !== 'revoked') continue;
+        if (existing?.key.id === messageId && (!accept || accept(existing.key)))
+          previews.set(key, { ...existing, text, type: type ?? existing.type });
       }
     }
   }
@@ -773,8 +865,11 @@ export class BaileysSessionStore {
     return null;
   }
 
-  /** Every spelling of one chat this session can connect: the id, its engine form, and its lid or phone twin. */
-  chatTwins(jid: string): string[] {
+  /**
+   * Every spelling of one chat this session can connect: the id, its engine form, and its lid or phone twin.
+   * `lidIndex` ({@link lidKeysByPhone}) answers a phone's mapped lids in place of a walk of every mapping.
+   */
+  chatTwins(jid: string, lidIndex?: Map<string, string[]>): string[] {
     const parsed = parseWaId(jid);
     const twins = [jid, this.toEngineJid(jid)];
     if (parsed.kind === 'lid') {
@@ -782,8 +877,12 @@ export class BaileysSessionStore {
       const phone = this.resolvePhone(jid);
       if (phone) twins.push(`${phone}@s.whatsapp.net`);
     } else if (parsed.kind === 'user') {
-      for (const [lid, pn] of this.lidToPn.entries()) {
-        if (userPart(pn) === parsed.userPart) twins.push(lid);
+      if (lidIndex) {
+        twins.push(...(lidIndex.get(parsed.userPart) ?? []));
+      } else {
+        for (const [lid, pn] of this.lidToPn.entries()) {
+          if (userPart(pn) === parsed.userPart) twins.push(lid);
+        }
       }
       for (const lid of this.lidStore?.lidsForPhone(parsed.userPart) ?? []) twins.push(`${lid}@lid`);
     }
@@ -797,6 +896,7 @@ export class BaileysSessionStore {
    * single non-ephemeral message must not clear a known timer; WhatsApp keeps stamping it while on).
    * A message no newer than the chat's last timer change (`ephemeralSettingTimestamp`, on any twin) is
    * skipped: it carries the old timer, and a reconnect flush or history sync records it after the change.
+   * A deleted chat has no record to carry that time, so the change time {@link applyChatTimer} kept counts too.
    */
   private recordEphemeralFromMessage(chatId: string, msg: WAMessage): void {
     const duration = this.extractEphemeralDuration(msg);
@@ -804,9 +904,11 @@ export class BaileysSessionStore {
       return;
     }
     const setAt = Math.max(
-      ...[this.chatKey(chatId), ...this.chatTwins(chatId)].map(k =>
+      ...[this.chatKey(chatId), ...this.chatTwins(chatId)].flatMap(k => [
         this.toUnixSeconds(this.chats.get(k)?.ephemeralSettingTimestamp),
-      ),
+        this.timerSetAt.get(k) ?? 0,
+        this.timerSetAt.get(this.toNeutralJid(k)) ?? 0,
+      ]),
     );
     if (setAt > 0 && this.toUnixSeconds(msg.messageTimestamp) <= setAt) {
       return;
@@ -860,9 +962,10 @@ export class BaileysSessionStore {
     // GET /contacts is the address book, not "everyone this session has ever seen". Baileys
     // documents `name` as the one YOU saved; `notify` is only the pushname they set themselves.
     //
-    // Deduplicated by neutral id: one person can occupy two entries, one keyed by `@lid` and one by
-    // the phone dialect, and when both carry a saved name they project to the SAME id once the lid
-    // resolves. Listing both put two rows sharing one id into the answer.
+    // Deduplicated by neutral id: entries whose raw keys spell one id (a `:device` suffix, the
+    // hosted dialect) fold into one row. A person held under both a `@lid` and a phone entry keeps
+    // two rows, since the neutral id leaves a lid a lid (`toNeutralJid` resolves nothing);
+    // the lid row still carries the phone number when one is known.
     //
     // The iteration is over a SNAPSHOT, and must stay that way: `toNeutralContact` resolves a lid
     // through `resolvePhone`, which reads this very map, and a read moves the entry to the
@@ -923,7 +1026,8 @@ export class BaileysSessionStore {
           ? userPart(c.id)
           : '';
       const lid = c.lid ? userPart(c.lid) : c.id.endsWith('@lid') ? userPart(c.id) : '';
-      if (phone !== want && lid !== want) continue;
+      // Digits are only comparable within one kind: a lid and a phone number can read the same.
+      if ((parsed.kind === 'user' ? phone : lid) !== want) continue;
       if (c.name) return this.toNeutralContact(c);
       unnamed ??= c;
     }
@@ -931,14 +1035,14 @@ export class BaileysSessionStore {
   }
 
   /**
-   * One row per conversation. A contact WhatsApp migrated to a lid can hold two records, one keyed by
+   * One row per neutral chat id. A contact WhatsApp migrated to a lid can hold two records, one keyed by
    * phone and one by lid (Baileys files an update under whichever id its source carried, and a record
-   * created before the lid->phone mapping was learned stays where it is), and both project to the same
-   * neutral id; listing each put two rows sharing one id into the answer. They fold like contacts do:
-   * the phone-keyed record is primary, the twin {@link chatJid} routes app-state writes to, and a field
-   * the primary lacks comes from the other. The preview is the newest message filed under any key that
-   * projects to the row, live or stored, indexed in one pass rather than a twin scan per chat. Stored ones
-   * are read last and hold no observed order, so a live one of the same second wins.
+   * created before the lid->phone mapping was learned stays where it is). The neutral id keeps a lid a
+   * lid ({@link toNeutralJid}), so those are two rows, `<phone>@c.us` and `<lid>@lid`, as the contact
+   * listing keeps the two identities apart. Records that do project to one id fold: the phone-keyed
+   * record is primary and a field it lacks comes from the other. The preview is the newest message filed
+   * under any key that projects to the row, live or stored, indexed in one pass rather than a twin scan
+   * per chat. Stored ones are read last and hold no observed order, so a live one of the same second wins.
    *
    * Every loop is over a SNAPSHOT: projecting an id resolves a lid through maps whose read moves the
    * entry to the most-recent end, so a live iterator would hand the same entry back forever.
@@ -1049,9 +1153,13 @@ export class BaileysSessionStore {
    * disappear. Folds a neutral `@c.us` id to the engine dialect first, like the other chat lookups.
    */
   getEphemeralExpiration(chatId: string): number | undefined {
+    // A phone the cache maps to more than one lid (a recycled number) names no one chat, so a send addressed to
+    // it alone carries no timer: what its keys hold was written for whichever holder came first.
+    const shared = this.phoneOfManyLids(this.chatTwins(chatId));
+    if (shared && parseWaId(chatId).kind === 'user') return undefined;
     // Prefer the timer learned from inbound messages (reliably present); try the raw, engine, and
     // neutral keys so an @lid-keyed entry and a phone-dialect send target resolve to the same value.
-    const fromMessage = [chatId, this.toEngineJid(chatId), ...this.chatTwins(chatId)]
+    const fromMessage = [chatId, this.toEngineJid(chatId), ...this.timerKeys(chatId)]
       .map(key => this.ephemeralByChat.get(key))
       .find(value => typeof value === 'number' && value > 0);
     if (typeof fromMessage === 'number' && fromMessage > 0) {
@@ -1062,7 +1170,7 @@ export class BaileysSessionStore {
       this.chats.get(chatId) ??
       this.chats.get(this.toEngineJid(chatId)) ??
       this.chats.get(this.toNeutralJid(chatId)) ??
-      this.chats.get(this.chatKey(chatId));
+      (shared ? undefined : this.chats.get(this.chatKey(chatId)));
     const exp = chat?.ephemeralExpiration;
     return typeof exp === 'number' && exp > 0 ? exp : undefined;
   }
@@ -1114,10 +1222,10 @@ export class BaileysSessionStore {
   }
 
   private toNeutralContact(c: BaileysContact): Contact {
-    // The number is read off the NEUTRAL id, which has already done the lid resolution: a lid-keyed
-    // entry whose mapping is known projects to `<phone>@c.us` and carries its number, where reading
-    // the raw `@lid` key answered an empty string for somebody the account has saved. An unresolved
-    // lid still answers '', which is the honest answer there.
+    // The id keeps a lid as a lid (`toNeutralJid` resolves nothing). The number is the record's own
+    // `phoneNumber`, else the phone `resolvePhone` knows for the lid, so a lid-keyed entry
+    // the account has saved still carries its number. An unresolved lid answers '', the honest
+    // answer there: a lid's digits are not a phone number.
     const id = this.toNeutralJid(c.id);
     const number = c.phoneNumber ? userPart(c.phoneNumber) : (this.resolvePhone(c.id) ?? '');
     return {
@@ -1329,6 +1437,17 @@ export class BaileysSessionStore {
       if (raw.kind === 'lid') twins.add(`${raw.userPart}@lid`);
     }
     return [...twins];
+  }
+
+  /** Phone digits to the lid keys this session maps to them as {@link chatTwins} finds them, raw, in one walk. */
+  private lidKeysByPhone(): Map<string, string[]> {
+    const index = new Map<string, string[]>();
+    for (const [lid, pn] of this.lidToPn.entries()) {
+      const lids = index.get(userPart(pn));
+      if (lids) lids.push(lid);
+      else index.set(userPart(pn), [lid]);
+    }
+    return index;
   }
 
   /** Phone digits to the lid JIDs this session maps to them, built once per listing. */

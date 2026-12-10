@@ -256,8 +256,14 @@ export interface BaileysEventsHost {
   recordMessage(msg: WAMessage, type?: MessageType, order?: number): void;
   /** Reserve a message's place in the observed order on arrival, ahead of any limiter, store or media wait. */
   nextMessageOrder?(): number;
-  /** Apply a message edit to the stored body. */
-  recordMessageEdit(chatId: string, messageId: string, text: string, type?: MessageType): void;
+  /** Apply a message edit to the chat preview, when `accept` (if given) accepts the key the preview holds. */
+  recordMessageEdit(
+    chatId: string,
+    messageId: string,
+    text: string,
+    type?: MessageType,
+    accept?: (key: WAMessageKey) => boolean,
+  ): void;
   findPersistedLidPhone?(jid: string): Promise<string | null>;
   /** Persist an inbound message to the store; undefined when no store is configured. */
   putStoredMessage(msg: WAMessage): Promise<void> | undefined;
@@ -381,7 +387,7 @@ export class BaileysEvents {
    */
   private readonly editedWhileInFlight = new Map<
     string,
-    { envelope: WAMessageKey; body: string; afterOtherText: boolean }
+    { envelope: WAMessageKey; body: string; afterOtherText: boolean; resolve?: (jid: string) => string | null }
   >();
 
   /**
@@ -488,7 +494,7 @@ export class BaileysEvents {
    */
   pendingEditOf(messageId: string, target: WAMessageKey): string | undefined {
     const edit = this.inboundInFlight.has(messageId) ? this.editedWhileInFlight.get(messageId) : undefined;
-    return edit && this.mayChange(target, edit.envelope, false) ? edit.body : undefined;
+    return edit && this.mayChange(target, edit.envelope, false, edit.resolve) ? edit.body : undefined;
   }
 
   /** Record an accepted delete for everyone of this message (see deletedForEveryone). */
@@ -752,20 +758,86 @@ export class BaileysEvents {
     chatId: string,
     messageId: string,
     body: string,
-    type?: MessageType,
-    generation = this.storeGeneration,
+    type: MessageType | undefined,
+    generation: number,
+    envelope: WAMessageKey,
+    isDelete: boolean,
+    resolveStored: (jid: string) => string | null,
+    storedChatId?: string,
   ): Promise<void> {
     if (generation !== this.storeGeneration) return;
-    if (type === undefined) this.host.recordMessageEdit(chatId, messageId, body);
-    else this.host.recordMessageEdit(chatId, messageId, body, type);
+    const pendingLids = new Set<string>();
+    const acceptFor = (
+      targetChatId: string,
+      resolve: (jid: string) => string | null,
+    ): ((key: WAMessageKey) => boolean) => {
+      const baseAccept = this.previewAuthor(envelope, isDelete, resolve);
+      const targetNeutral = this.host.toNeutralJid(targetChatId);
+      const targetKind = parseWaId(targetChatId).kind;
+      return key => {
+        if (targetKind === 'user' && key.remoteJid && parseWaId(key.remoteJid).kind === 'lid') {
+          const phone = resolve(key.remoteJid);
+          if (!phone) {
+            pendingLids.add(key.remoteJid);
+            return false;
+          }
+          if (`${phone}@c.us` !== targetNeutral) return false;
+        }
+        return baseAccept(key);
+      };
+    };
+    this.host.recordMessageEdit(chatId, messageId, body, type, acceptFor(chatId, resolveStored));
+    if (storedChatId && storedChatId !== chatId) {
+      this.host.recordMessageEdit(storedChatId, messageId, body, type, acceptFor(storedChatId, resolveStored));
+    }
     if (parseWaId(chatId).kind === 'lid') {
       const phone = await this.host.findPersistedLidPhone?.(chatId).catch(() => null);
       if (generation !== this.storeGeneration) return;
       if (phone) {
-        if (type === undefined) this.host.recordMessageEdit(`${phone}@s.whatsapp.net`, messageId, body);
-        else this.host.recordMessageEdit(`${phone}@s.whatsapp.net`, messageId, body, type);
+        const phoneChatId = `${phone}@s.whatsapp.net`;
+        this.host.recordMessageEdit(phoneChatId, messageId, body, type, acceptFor(phoneChatId, resolveStored));
+      }
+    } else if (pendingLids.size > 0) {
+      const targetPhone = userPart(this.host.toNeutralJid(chatId));
+      for (const lidChatId of pendingLids) {
+        const phone = await this.host.findPersistedLidPhone?.(lidChatId).catch(() => null);
+        if (generation !== this.storeGeneration) return;
+        if (phone && phone === targetPhone) {
+          const resolveWithLid = (jid: string): string | null =>
+            userPart(jid) === userPart(lidChatId) ? phone : resolveStored(jid);
+          this.host.recordMessageEdit(lidChatId, messageId, body, type, acceptFor(lidChatId, resolveWithLid));
+        }
       }
     }
+  }
+
+  /**
+   * Whether an edit or delete sent under `envelope` may change the chat preview of the message keyed
+   * `key`. The preview is that chat's own, so only the author is judged: the account's message changes
+   * only by the account, a group member's only by that member, and a group delete comes from anyone,
+   * as an admin may delete. The change may name a message the store does not hold (a history-synced or
+   * an evicted one), which targetsForeignMessage then lets through for the session to judge; the
+   * preview is judged here instead. Ids that cannot be compared (a lid nothing resolves, against a
+   * phone) are not called different, as in readsAsForeign.
+   */
+  private previewAuthor(
+    envelope: WAMessageKey,
+    isDelete: boolean,
+    resolve: (jid: string) => string | null,
+  ): (key: WAMessageKey) => boolean {
+    const neutral = (jid: string): string => {
+      const phone = parseWaId(jid).kind === 'lid' ? resolve(jid) : null;
+      return phone ? `${phone}@c.us` : this.host.toNeutralJid(jid);
+    };
+    return key => {
+      if (isDelete && parseWaId(key.remoteJid ?? '').kind === 'group') return true;
+      if ((key.fromMe === true) !== (envelope.fromMe === true)) return false;
+      return (
+        key.fromMe === true ||
+        !key.participant ||
+        !differentWaIds([key.participant, key.participantAlt], [envelope.participant, envelope.participantAlt], neutral)
+      );
+    };
   }
 
   private async processInboundMessage(
@@ -896,7 +968,7 @@ export class BaileysEvents {
       // leaves it, and a delete wins over an edit.
       const deleted = storedId !== null && this.deletedForEveryone.has(storedId);
       const edit = storedId !== null && !deleted ? this.editedWhileInFlight.get(storedId) : undefined;
-      const editedBody = edit && this.mayChange(msg.key, edit.envelope, false) ? edit.body : undefined;
+      const editedBody = edit && this.mayChange(msg.key, edit.envelope, false, edit.resolve) ? edit.body : undefined;
       let toStore = deleted ? { ...msg, message: null } : msg;
       if (editedBody !== undefined) {
         // A copy, so the edit reaches neither Baileys' object nor anyone else holding it.
@@ -929,7 +1001,7 @@ export class BaileysEvents {
         const receipt = opts.ticket ? emit?.(incoming, opts.ticket) : emit?.(incoming);
         this.watchOutcome(msg.key, receipt, opts.generation);
       }
-      this.host.recordMessage(msg, incoming.type, opts.order);
+      this.host.recordMessage(msg, deleted ? 'revoked' : incoming.type, opts.order);
       if (deleted) {
         this.host.recordMessageEdit(chatJid, storedId, '', 'revoked');
       } else if (editedBody !== undefined && storedId !== null) {
@@ -1101,8 +1173,6 @@ export class BaileysEvents {
           body: '',
           timestamp: toUnixSeconds(msg.messageTimestamp),
         };
-        await this.recordPreviewChange(chatJid, revoked.id, '', 'revoked', opts.generation);
-        if (opts.generation !== this.storeGeneration) return;
         // While the target is still being processed, the store change waits for it and lands after
         // this delete is announced, and a repeat delivery may already hold the content in the store:
         // record the delete now, checked against the target's own key.
@@ -1112,9 +1182,27 @@ export class BaileysEvents {
         }
         // The stored copy keeps its key, so a late re-delivery is still recognised and a delete
         // for me can still address it, but loses its content, so nothing can quote or resend it.
-        const resolveStored = await this.reportedPhones(
-          (await this.readTarget(revoked.id, 'reading a delete target'))?.key,
+        const storedKey = (await this.readTarget(revoked.id, 'reading a delete target'))?.key ?? target?.key;
+        const resolveStored = await this.reportedPhones(storedKey, target?.key, msg.key);
+        if (opts.generation !== this.storeGeneration) return;
+        const currentTarget = this.inboundInFlight.get(revoked.id) ?? target;
+        if (currentTarget && this.mayChange(currentTarget.key, msg.key, true, resolveStored)) {
+          this.markDeletedForEveryone(revoked.id);
+        }
+        const storedChatJid =
+          storedKey?.remoteJid && this.mayChange(storedKey, msg.key, true, resolveStored)
+            ? baileysChatJid(storedKey.remoteJid, storedKey.participant, storedKey.fromMe === true)
+            : undefined;
+        await this.recordPreviewChange(
+          chatJid,
+          revoked.id,
+          '',
+          'revoked',
+          opts.generation,
           msg.key,
+          true,
+          resolveStored,
+          storedChatJid,
         );
         if (opts.generation !== this.storeGeneration) return;
         this.changeStoredMessage(pm.key?.id, stored =>
@@ -1168,22 +1256,46 @@ export class BaileysEvents {
           editedContentType === 'documentWithCaptionMessage' ||
           editedContentType === 'stickerMessage';
         const edited: EditedMessage = buildEditedMessage(base, hasMedia);
-        await this.recordPreviewChange(chatJid, edited.messageId, edited.body, undefined, opts.generation);
-        if (opts.generation !== this.storeGeneration) return;
-        const target = this.inboundInFlight.get(edited.messageId);
-        if (target && this.mayChange(target.key, msg.key, false)) {
+        const recordInFlightEdit = (resolve?: (jid: string) => string | null): void => {
           const earlier = this.editedWhileInFlight.get(edited.messageId);
           const afterOtherText = !!earlier && (earlier.afterOtherText || earlier.body !== edited.body);
           this.editedWhileInFlight.delete(edited.messageId); // re-inserted as the newest
-          this.editedWhileInFlight.set(edited.messageId, { envelope: msg.key, body: edited.body, afterOtherText });
+          this.editedWhileInFlight.set(edited.messageId, {
+            envelope: msg.key,
+            body: edited.body,
+            afterOtherText,
+            resolve,
+          });
           if (this.editedWhileInFlight.size > BaileysEvents.DELETED_FOR_EVERYONE_LIMIT) {
             const [oldest] = this.editedWhileInFlight.keys();
             this.editedWhileInFlight.delete(oldest);
           }
+        };
+        const target = this.inboundInFlight.get(edited.messageId);
+        if (target && this.mayChange(target.key, msg.key, false)) {
+          recordInFlightEdit();
         }
-        const resolveStored = await this.reportedPhones(
-          (await this.readTarget(edited.messageId, 'reading an edit target'))?.key,
+        const storedKey = (await this.readTarget(edited.messageId, 'reading an edit target'))?.key ?? target?.key;
+        const resolveStored = await this.reportedPhones(storedKey, target?.key, msg.key);
+        if (opts.generation !== this.storeGeneration) return;
+        const currentTarget = this.inboundInFlight.get(edited.messageId) ?? target;
+        if (currentTarget && this.mayChange(currentTarget.key, msg.key, false, resolveStored)) {
+          recordInFlightEdit(resolveStored);
+        }
+        const storedChatJid =
+          storedKey?.remoteJid && this.mayChange(storedKey, msg.key, false, resolveStored)
+            ? baileysChatJid(storedKey.remoteJid, storedKey.participant, storedKey.fromMe === true)
+            : undefined;
+        await this.recordPreviewChange(
+          chatJid,
+          edited.messageId,
+          edited.body,
+          undefined,
+          opts.generation,
           msg.key,
+          false,
+          resolveStored,
+          storedChatJid,
         );
         if (opts.generation !== this.storeGeneration) return;
         this.changeStoredMessage(edited.messageId, stored => {
