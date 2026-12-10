@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dashboard: Clear chat and Delete chat are offered on Baileys sessions too, now that the phone applies both (upstream 0.27).
 - Baileys engine: `@whiskeysockets/baileys` 7.0.0-rc14 to 7.1.1 and `libsignal` 6.0.0 to 7.0.1. The media stream, media download signal and app-state resync patches are removed, as the library carries those fixes. `scripts/patch-baileys-status-ack.js` now replaces the `<status>` handler the library registers, keeping one plain ack for every outcome, and `scripts/patch-baileys-pairing.js` takes upstream's version for 7.1.1 (upstream unreleased).
 - Baileys: a send whose recipient lookup WhatsApp never answers fails with `503` after a minute, with nothing sent and a keyed send's `Idempotency-Key` freed. Editing or deleting a channel message waits for WhatsApp's acknowledgement, answering `403` when WhatsApp refuses it and `503` when none arrives within a minute or while an earlier change of that message still awaits one (upstream unreleased).
 - Baileys: `scripts/patch-baileys-ciphertext-retry.js` lets a message that decrypts only on a retry update its chat (unread count, unarchive) and report its RSVP, which 7.1.1 skips as a repeat (upstream unreleased).
@@ -28,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: a send, typing state or presence request to a phone id whose digits can be no phone number written with its country code (a leading 0 or 10, fewer than 5 digits or more than 20) no longer waits on a LID lookup WhatsApp leaves unanswered, 30 seconds and then mostly `503`; the recipient check answers at once, `400` when WhatsApp holds no account for the digits (upstream 0.35).
 - Baileys: a comment that the library upserts a second time once decrypted no longer reaches `message.received` as an ordinary message (upstream unreleased).
 - Baileys: `scripts/patch-baileys-event-buffer.js` keeps what the library's event buffer dropped while it batches events (on connect and around every node it processes): every `group.update` of a group in one window, including a change after a group snapshot, every RSVP to one event, and the lid to phone pairs of a history sync (upstream 0.31).
+- Baileys: a clear, delete, archive or unread mark is indexed by the same chat jid as the message it is keyed to, so the phone applies it, and a chat with no message in memory since the session started is keyed to the newest message the gateway stored for it, of the linked account only. Archive and unread with no message known at all go out without one for a chat the session knows; an id it knows no chat for still answers `success: false`. A read receipt without `messageIds` falls back to the newest stored received message the same way (upstream 0.27).
+- Baileys: a chat deleted on WhatsApp stays out of the chat list until a newer message re-creates it, and no chat write or receipt is keyed to a message from before the deletion. A message in the same second as the deletion is ordered against it, and a re-created chat keeps its unread count (upstream 0.27).
+- Baileys: the chat list previews the latest of two messages sent in the same second, and a read receipt or unread mark takes that one (upstream 0.26).
 
 ### Security
 

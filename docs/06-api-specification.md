@@ -525,6 +525,8 @@ Sorted by `timestamp` DESC (most recent first) then paginated. `timestamp` is an
 
 On the Baileys engine the list is rebuilt after a restart: groups and chats with a persisted archive, pin or mute state come back at once, and any other 1:1 chat when its next message arrives. See `docs/29-engine-capability-matrix.md` §29.7 (`getChats` after a restart).
 
+On the Baileys engine a chat deleted on WhatsApp (on the phone, or through `chats/delete`) is left out until a newer message re-creates it. The deletion is dated when the session learns of it, so a message sent before it and delivered late does not bring the chat back.
+
 **Errors:** `400` session not started · `401` · `403` · `404` session not found · `409` session not connected (also answered for a few seconds while WhatsApp Web reloads its page and the engine re-injects) · `503` page connection died mid-read, or the command timed out
 
 #### GET /api/sessions/stats/overview
@@ -994,9 +996,9 @@ Mark a chat as read/seen.
 | `chatId`     | string   | Yes      | `@IsString`; `@IsNotEmpty`; `@MaxLength(255)`; `@Matches(/^[^\s@]+@[^\s@]+$/)` (localpart@host, no whitespace) | Engine-native JID, e.g. `1234567890@c.us` (wwebjs) or `1234@s.whatsapp.net` (Baileys)                                |
 | `messageIds` | string[] | No       | `@IsArray`; `@ArrayNotEmpty`; `@ArrayMaxSize(100)`; each a non-empty token with no whitespace                  | Messages to acknowledge. Omit the field to acknowledge only the newest received message; an empty array is rejected. |
 
-Baileys acknowledges individual messages rather than chats, and the receipt enumerates ids instead of carrying a read-up-to watermark. Without `messageIds` only the newest received message the engine still holds in memory gets a receipt, so a burst leaves its earlier messages unread and a session restarted since the message arrived has nothing to acknowledge at all. Each supplied id is resolved through the message store, which is what carries the `participant` a group receipt needs. An id the store never held (history backfill) in a group takes its `participant` from the author the gateway stored for that message; one with no stored author is left out of the receipt, and the route answers `{ "success": false }` when none of the ids could be named. Ignored by whatsapp-web.js, whose own `sendSeen` is chat-level.
+Baileys acknowledges individual messages rather than chats, and the receipt enumerates ids instead of carrying a read-up-to watermark. Without `messageIds` only the newest received message gets a receipt: the one the engine holds in memory, else, for a session restarted since it arrived, the newest received message the gateway stored. A burst therefore leaves its earlier messages unread. Each supplied id is resolved through the message store, which is what carries the `participant` a group receipt needs. An id the store never held (history backfill) in a group takes its `participant` from the author the gateway stored for that message; one with no stored author is left out of the receipt, and the route answers `{ "success": false }` when none of the ids could be named. Ignored by whatsapp-web.js, whose own `sendSeen` is chat-level.
 
-Once a receipt that names the chat's newest received message has gone out, Baileys sets the chat's `unreadCount` back to `0` in `GET /api/sessions/:sessionId/chats`: the engine raises the count with the messages received, and no receipt lowers it. A receipt that names only an older message of a burst, or only the account's own messages, leaves the count alone. Nothing more is sent for the count. A chat marked unread by hand, through `POST /api/sessions/:sessionId/chats/unread` or on the phone, is listed with `unreadCount` `-1` and takes a second write that undoes the mark in the account's app state, keyed to the chat's last known message and not sent when the session knows none. That write does not change the answer: when WhatsApp refuses it or does not confirm it within the request budget, a warning is logged, the route still answers for the receipt, and the chat stays marked unread.
+Once a receipt that names the chat's newest received message has gone out, Baileys sets the chat's `unreadCount` back to `0` in `GET /api/sessions/:sessionId/chats`: the engine raises the count with the messages received, and no receipt lowers it. A receipt that names only an older message of a burst, or only the account's own messages, leaves the count alone. Nothing more is sent for the count. A chat marked unread by hand, through `POST /api/sessions/:sessionId/chats/unread` or on the phone, is listed with `unreadCount` `-1` and takes a second write that undoes the mark in the account's app state, keyed to the chat's newest message in memory, else the newest one the gateway stored, and not sent when the session knows none. That write does not change the answer: when WhatsApp refuses it or does not confirm it within the request budget, a warning is logged, the route still answers for the receipt, and the chat stays marked unread.
 
 ```json
 { "chatId": "1234567890@c.us", "messageIds": ["3EB0C767D26B8A3F1A2B", "3EB0C767D26B8A3F1A2C"] }
@@ -1011,8 +1013,8 @@ Once a receipt that names the chat's newest received message has gone out, Baile
 Returns HTTP `200`, matching the OpenAPI contract.
 
 > **`success: false` is a real outcome on the Baileys engine.** The read receipt is sent against the
-> newest message the chat received, so a chat the session has received no message in (one holding
-> only the account's own sends included) is reported as declined rather than marked read. The
+> newest message the chat received, in memory or stored, so a chat with neither (one holding only
+> the account's own sends included) is reported as declined rather than marked read. The
 > whatsapp-web.js engine reads the chat from the page and needs no local history, but it still
 > answers `success: false` for a chat the page cannot find or when the page declines the read.
 
@@ -1050,6 +1052,8 @@ This route takes `chatId` alone. It previously shared `MarkChatReadDto`, which i
 
 Returns HTTP `200`, matching the OpenAPI contract.
 
+On Baileys the mark is keyed to the chat's newest message: the one held in memory, else the newest one the gateway stored. With neither it is sent without one, which WhatsApp applies to a chat in the list. The route answers `success: false` instead for an archived chat, which the phone leaves unmarked without one, and for an id the session knows no chat for.
+
 **Errors:** `400` validation, or session not started · `401` · `403` · `404` session not found · `409` the session is not connected (engine exists but is not `ready`) · `503` WhatsApp did not answer within the request budget, or the engine’s browser page died — the change may or may not have been applied
 
 #### DELETE /api/sessions/:sessionId/chats/:chatId/messages
@@ -1073,9 +1077,9 @@ Delete every message in a chat, keeping the chat itself in the list.
 
 On success the gateway also removes its stored copies of the chat's messages (rows, inline and archived media, search entries) and emits `message:deleted` for each. Changes made on the phone are not mirrored.
 
-> **`success: false` is a real outcome**, as with `chats/archive`: an unknown chat on
-> whatsapp-web.js, or on Baileys a chat with no known history — the clear is an app-state
-> modification keyed to the chat's last message.
+> **`success: false` is a real outcome**: an unknown chat on whatsapp-web.js, or on Baileys a chat
+> with no message in memory or stored — the clear is an app-state modification keyed to the chat's
+> last message, and the gateway never guesses one.
 
 **Errors:** `400` session not ready · `401` missing/invalid API key · `404` session not found · `409` the session is not connected (engine exists but is not `ready`) · `503` WhatsApp did not answer within the request budget, or the engine’s browser page died — the change may or may not have been applied
 
@@ -1108,10 +1112,12 @@ Archive or unarchive a chat.
 { "success": true }
 ```
 
-> **`success: false` is a real outcome here, not an error.** On the Baileys engine the archive is an
-> app-state modification keyed to the chat's **last message**, so a chat with no known history
-> cannot be archived at all — the same limitation `chats/delete` and `chats/unread` already carry on
-> that engine. Rather than fail with a 500, the endpoint reports `success: false`.
+> On the Baileys engine the archive is an app-state modification keyed to the chat's **last
+> message**: the one held in memory, else the newest one the gateway stored. A chat with neither,
+> one that had no traffic since the session started and none stored, is archived without one, which
+> WhatsApp applies as well. An id the session knows no chat for (no chat record, persisted state or
+> stored message) answers `success: false`: Baileys replays its own change locally, so archiving it
+> would list a chat the account does not have.
 
 > **No `chat.archived` webhook fires for your own archive.** Baileys emits no event for a change the
 > account itself made (remote-device archives arrive later via chat-update diffing), and
@@ -1244,6 +1250,9 @@ Delete a chat from the chat list (e.g. a group you have left).
 Returns HTTP `200`, matching the OpenAPI contract.
 
 On success the gateway also removes its stored copies of the chat's messages (rows, inline and archived media, search entries) and emits `message:deleted` for each. Changes made on the phone are not mirrored.
+
+> **`success: false` is a real outcome**, as with the clear: on Baileys the delete is keyed to the
+> chat's last message, in memory or stored, and a chat with neither is not deleted.
 
 **Errors:** `400` validation, or session not started · `401` · `403` · `404` session not found · `409` the session is not connected (engine exists but is not `ready`) · `503` WhatsApp did not answer within the request budget, or the engine’s browser page died — the change may or may not have been applied
 
