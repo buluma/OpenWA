@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Docker: the `WITH_BROWSER` build arg (`true` by default). `WITH_BROWSER=false` builds an image for Baileys only, without Chromium, the libraries installed only for it or the amd64 Chrome for Testing download (about 475 MB installed on arm64); ffmpeg stays. A whatsapp-web.js session on such an image fails at start with `No browser at PUPPETEER_EXECUTABLE_PATH ...`, which names the build arg, instead of Puppeteer's launch error; the same check catches any `PUPPETEER_EXECUTABLE_PATH` that points at nothing.
 
+### Changed
+
+- Baileys engine: `@whiskeysockets/baileys` 7.0.0-rc14 to 7.1.1 and `libsignal` 6.0.0 to 7.0.1. The media stream, media download signal and app-state resync patches are removed, as the library carries those fixes. `scripts/patch-baileys-status-ack.js` now replaces the `<status>` handler the library registers, keeping one plain ack for every outcome, and `scripts/patch-baileys-pairing.js` takes upstream's version for 7.1.1 (upstream unreleased).
+- Baileys: a send whose recipient lookup WhatsApp never answers fails with `503` after a minute, with nothing sent and a keyed send's `Idempotency-Key` freed. Editing or deleting a channel message waits for WhatsApp's acknowledgement, answering `403` when WhatsApp refuses it and `503` when none arrives within a minute or while an earlier change of that message still awaits one (upstream unreleased).
+- Baileys: `scripts/patch-baileys-ciphertext-retry.js` lets a message that decrypts only on a retry update its chat (unread count, unarchive) and report its RSVP, which 7.1.1 skips as a repeat (upstream unreleased).
+
 ### Fixed
 
 - Dashboard: the Infrastructure migrations card no longer says pending migrations run at startup when they do not. On SQLite with `DATABASE_SYNCHRONIZE=true` the boot skips every data migration, and the card now warns so and names the setting; `GET /api/infra/status` reports it as `database.migrationsRun`.
@@ -20,9 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audit: `GET /api/sessions/{sessionId}/qr` writes one `session_qr_generated` row per QR code and reader (API key and client address) instead of one per read, so a polling pairing dialog no longer fills the audit log (upstream 0.33.0).
 - Baileys: after an API send to a phone number that went out to the contact's `@lid`, confirm the pair with WhatsApp off the send path, so the sent message shows in the chat listed under that `@lid` without waiting for the contact to reply; one query at a time, each pair asked about at most every 15 minutes, and none for 15 minutes after WhatsApp rate-limits one (upstream 0.33.0, without its storing of a send under another spelling of the number).
 - Baileys: a send, typing state or presence request to a phone id whose digits can be no phone number written with its country code (a leading 0 or 10, fewer than 5 digits or more than 20) no longer waits on a LID lookup WhatsApp leaves unanswered, 30 seconds and then mostly `503`; the recipient check answers at once, `400` when WhatsApp holds no account for the digits (upstream 0.35).
+- Baileys: a comment that the library upserts a second time once decrypted no longer reaches `message.received` as an ordinary message (upstream unreleased).
+
+### Security
+
+- Baileys: a retry receipt is answered only with a message the account sent, so a forged receipt can no longer make the account send a message it received again under its own identity (upstream unreleased).
+- Baileys 7.1.1 verifies the server's certificate in the Noise handshake, checks a downloaded media file against its MAC and fetches media from WhatsApp media hosts only, and libsignal 7 no longer prints Signal sessions to the process output (upstream unreleased).
 
 ### Dependencies
 
+- Override `unzipper` to `^0.12.5` (0.12.5 installed), closing GHSA-2756-j7rr-9464, a path traversal on archive extraction; `whatsapp-web.js` 1.34.7 pins 0.12.3 for its `RemoteAuth` strategy, which OpenWA does not use (upstream unreleased).
 - Update `engine.io` to 6.6.13, `socket.io-adapter` to 2.5.9 and `ws` to 8.23.1 in the gateway, closing high-severity advisories in Engine.IO (GHSA-v775-f652-7rv6, GHSA-c8pq-854x-25q2) and `ws` (GHSA-37g9-w4hg-h9qr); all three ship in the runtime tree, and the separate `ws` copy under `puppeteer-core` goes away (upstream 0.34).
 - Update `cross-spawn` to 7.1.2 in the gateway and dashboard lockfiles, closing its Windows command and argument injection advisories (GHSA-ghv9-86vm-4v8m, GHSA-w3gc-668g-rf8f, GHSA-m6qr-m48x-3xhh) (upstream 0.34).
 - Override `ws` to `^8.23.0` in the dashboard (8.23.1 installed), closing GHSA-37g9-w4hg-h9qr there; `engine.io-client` 6.6.8 still pins `ws` to 8.21.x (upstream 0.34).

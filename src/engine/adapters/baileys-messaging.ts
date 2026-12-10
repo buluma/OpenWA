@@ -45,7 +45,12 @@ import { EngineTransportError } from '../../common/errors/engine-transport.error
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { EngineNotSentError } from '../../common/errors/engine-not-sent.error';
 import { canBePhoneNumber, isIndividualWid, parseWaId, userPart } from '../identity/wa-id';
-import { BAILEYS_QUERY_BUDGET_MS, confirmedWrite, withQueryDeadline } from './baileys-query-deadline';
+import {
+  BAILEYS_QUERY_BUDGET_MS,
+  confirmedWrite,
+  isUnansweredQuery,
+  withQueryDeadline,
+} from './baileys-query-deadline';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 import { describeAudio } from './baileys-audio-probe';
 
@@ -279,12 +284,51 @@ export async function resolveMediaBuffer(
  * Give a WhatsApp throttle or timeout answer (WA code 429 or 408) its retryable 503 instead of letting
  * the raw Boom surface as a 500. `sendMessage` awaits several IQs before it relays the message (group
  * roster, devices, sessions) and nothing after the relay awaits a result, so a numeric code here is a
- * query WhatsApp turned away: a 429 provably sent nothing. Every other failure is returned untouched.
+ * query WhatsApp turned away: a 429 provably sent nothing. So does a query WhatsApp never answered
+ * (isUnansweredQuery, Baileys 7.1): the lookup of the recipient's devices, keys or group members failed
+ * before the stanza was written. Every other failure is returned untouched.
  */
 export function mapSendRefusal(error: unknown): unknown {
+  if (isUnansweredQuery(error)) {
+    return new EngineNotSentError('WhatsApp did not answer a lookup of the recipient the send depends on');
+  }
   const code = refusedStatusCode(error);
   if (code === 429) return new EngineThrottledError('WhatsApp rate-limited the send (code 429)');
   if (code === 408) return new EngineTransportError('WhatsApp timed out a query the send depends on (code 408)');
+  return error;
+}
+
+/** Baileys' message for a channel acknowledgement that carried an error: the Boom's status is WhatsApp's code. */
+const CHANNEL_CHANGE_REJECTED = 'Server rejected the message';
+
+/** The Boom Baileys raises when a socket closes, or is closed, under a pending call. */
+const CONNECTION_CLOSED = 428;
+
+/**
+ * The failure of a channel message edit or delete. Since Baileys 7.1 one waits for WhatsApp's acknowledgement AFTER
+ * writing the change (`newsletterMutation`), so a connection that closed and an acknowledgement that never came prove
+ * nothing either way. What the acknowledgement says is WhatsApp's verdict, and a refused change was not applied.
+ * Baileys also turns a change away unwritten, with a 409 of its own, while an earlier change of the same message
+ * still waits for its acknowledgement.
+ */
+export function mapChannelChangeFailure(error: unknown): unknown {
+  if (isUnansweredQuery(error)) return mapSendRefusal(error);
+  const boom = error as { isBoom?: unknown; message?: unknown; output?: { statusCode?: unknown } } | null;
+  const status = boom?.isBoom === true ? boom.output?.statusCode : undefined;
+  const rejected = boom?.message === CHANNEL_CHANGE_REJECTED && typeof status === 'number';
+  if (status === 409 && !rejected) {
+    return new EngineNotSentError(
+      'An earlier change of this channel message is still waiting for WhatsApp to confirm it',
+    );
+  }
+  const code = refusedStatusCode(error) ?? (rejected ? status : undefined);
+  if (code === 429) return new EngineThrottledError('WhatsApp rate-limited the channel message change (code 429)');
+  if (code !== undefined && code !== 408 && (rejected || (code >= 400 && code < 500))) {
+    return new EngineRefusedError(`WhatsApp refused the channel message change (code ${code})`);
+  }
+  if (typeof error === 'number' || status === CONNECTION_CLOSED || status === 408 || code === 408) {
+    return new EngineTransportError('WhatsApp did not confirm the channel message change, which may have been applied');
+  }
   return error;
 }
 
@@ -480,8 +524,8 @@ export class BaileysMessaging {
       this.queryBudgetMs,
       'WhatsApp did not answer the number-check query in time',
     );
-    // onWhatsApp has no else branch after `if (results)`, so it resolves undefined when the usync
-    // query goes unanswered — and Baileys' query() swallows its own timeout rather than throwing.
+    // onWhatsApp has no else branch after `if (results)`, so it resolves undefined for a usync answer
+    // that is not a result (an unanswered query rejects since Baileys 7.1, see isUnansweredQuery).
     // An empty ARRAY is a real answer; undefined is the absence of one, and coalescing the two
     // turns "we never heard back" into "this number is not on WhatsApp", which the caller then
     // acts on. The two are distinguishable here, so they are distinguished.
@@ -1146,7 +1190,9 @@ export class BaileysMessaging {
         if (resolvedCacheKey !== numberIdCacheKey) this.forgetNumberId(resolvedCacheKey);
       }
       if (this.host.getSocketOrNull() !== sock) throw new EngineNotReadyError();
-      throw mapSendRefusal(error);
+      throw jid.endsWith('@newsletter') && ('edit' in content || 'delete' in content)
+        ? mapChannelChangeFailure(error)
+        : mapSendRefusal(error);
     }
     // Mutations are announced by their library echo; no local callback replaces it.
     if (!('react' in content || 'delete' in content || 'edit' in content)) this.host.rememberOwnSend(sent?.key?.id);

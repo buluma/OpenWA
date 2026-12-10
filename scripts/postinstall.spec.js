@@ -34,12 +34,10 @@ const EXPECTED_PATCHER_ORDER = [
   'patch-wwebjs-group-description.js',
   'patch-wwebjs-media-id.js',
   'patch-wwebjs-send-error.js',
-  'patch-baileys-appstate.js',
   'patch-baileys-newsletter-create.js',
-  'patch-baileys-media.js',
-  'patch-baileys-media-signal.js',
   'patch-baileys-pairing.js',
   'patch-baileys-status-ack.js',
+  'patch-baileys-ciphertext-retry.js',
   'patch-wwebjs-puppeteer.js',
 ];
 
@@ -88,7 +86,7 @@ function makeRoot({
     fs.writeFileSync(path.join(root, 'scripts', 'patch-wwebjs-participant-arity.js'), '// stub\n');
   }
   if (baileysPatcher) {
-    fs.writeFileSync(path.join(root, 'scripts', 'patch-baileys-appstate.js'), '// stub\n');
+    fs.writeFileSync(path.join(root, 'scripts', 'patch-baileys-pairing.js'), '// stub\n');
   }
   if (baileysNewsletterPatcher) {
     fs.writeFileSync(path.join(root, 'scripts', 'patch-baileys-newsletter-create.js'), '// stub\n');

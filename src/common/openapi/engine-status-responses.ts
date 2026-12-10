@@ -130,6 +130,12 @@ export const MESSAGE_NOT_FOUND_404 =
   "No such message: the id is outside the engine's lookup window (roughly the last hundred messages " +
   'of the chat, or absent from the Baileys store) or the message was revoked.';
 
+/** A channel message edit or deletion on Baileys, which waits for WhatsApp's acknowledgement (mapChannelChangeFailure). */
+export const CHANNEL_CHANGE_503 =
+  "On Baileys, a channel message change waits for WhatsApp's acknowledgement and also answers 503 when none " +
+  'arrives within a minute (the change may have been applied) or while an earlier change of that message still ' +
+  'awaits one, up to two minutes after it was sent (nothing was sent).';
+
 /**
  * `MessageNotFoundError` (404) on the send routes that take a `quotedMessageId`. Not the react/delete
  * wording: whatsapp-web.js looks the quote up by id in the page's message collection and then by
