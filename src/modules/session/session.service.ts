@@ -22,6 +22,7 @@ import {
   LessThanOrEqual,
   DataSource,
   FindManyOptions,
+  FindOneOptions,
   FindOptionsWhere,
   Raw,
 } from 'typeorm';
@@ -54,13 +55,19 @@ import { ListingMemo } from '../../common/utils/listing-memo';
 import { isTransientDbError, isUniqueViolation } from '../../common/utils/db-errors';
 import { awaitNoOpenTransaction } from '../../common/utils/shared-connection';
 import { resolveFeatureFlags } from '../../config/feature-flags';
-import { IWhatsAppEngine, ChatSummary, ChatState } from '../../engine/interfaces/whatsapp-engine.interface';
+import {
+  IWhatsAppEngine,
+  ChatSummary,
+  ChatState,
+  StoredChatMessageLookup,
+} from '../../engine/interfaces/whatsapp-engine.interface';
 import { createLogger } from '../../common/services/logger.service';
 import { ShutdownService } from '../../common/services/shutdown.service';
 import { HookManager } from '../../core/hooks';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { resolveJidCandidates } from '../../engine/identity/jid-candidates';
-import { chatKind } from '../../engine/identity/wa-id';
+import { ownAccountIds } from '../../engine/adapters/baileys-stored-chat-previews.service';
+import { chatKind, parseWaId } from '../../engine/identity/wa-id';
 import { Message, MessageDirection } from '../message/entities/message.entity';
 import { ServerShuttingDownException, SessionStoppedException } from './session-engine-controls';
 // Type-only: the module binds this class to PLUGIN_SESSION_PORT with a `useExisting` alias, which
@@ -1433,7 +1440,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     const engine = this.requireEngine(id);
 
     const authors = await this.groupAuthors(id, chatId, messageIds);
-    return engine.sendSeen(chatId, messageIds, authors).finally(() => this.chatListings.drop(id));
+    return engine
+      .sendSeen(chatId, messageIds, authors, this.storedLastMessage(id, chatId, engine, { receivedOnly: true }))
+      .finally(() => this.chatListings.drop(id));
   }
 
   /**
@@ -1467,12 +1476,97 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     await this.findOne(id); // Verify session exists
     const engine = this.requireEngine(id);
 
-    return engine.markUnread(chatId).finally(() => this.chatListings.drop(id));
+    return engine
+      .markUnread(chatId, this.storedLastMessage(id, chatId, engine))
+      .finally(() => this.chatListings.drop(id));
   }
 
   /**
+   * The newest message the gateway stored for a chat, for an engine that keys chat writes to one and
+   * holds none for the chat itself (Baileys after a restart, #1891). The lookup runs only when the
+   * engine calls it, and covers every id form of the chat (the GET messages filter's rules).
+   *
+   * Only the account `engine` is linked to counts, as in the chat list: the table outlives an unlink, so
+   * a session linked to another number still holds the rows of the one before, and a key naming one of
+   * those names a message the linked phone never held. The engine knows the account from its credentials
+   * (`sessions.phone` is a control flag that an unlink clears), and it is the engine that builds the
+   * write from the answer, so it is asked, not whichever engine the registry holds by then. A received
+   * message names the account in `to`, a sent one in `from`; with no account known, none is answered.
+   *
+   * A received group message counts only with its sender, which the key needs; `receivedOnly` asks
+   * for the newest received message, the one a read receipt acknowledges.
+   */
+  private storedLastMessage(
+    sessionId: string,
+    chatId: string,
+    engine: IWhatsAppEngine,
+    { receivedOnly = false }: { receivedOnly?: boolean } = {},
+  ): StoredChatMessageLookup {
+    return async () => {
+      const linkedPhone = engine.getPhoneNumber();
+      if (!linkedPhone) return null;
+      const own = In(ownAccountIds(linkedPhone));
+      const expanded = await resolveJidCandidates(chatId, {
+        resolveLid: lid => this.lidMappingStore.findPhoneForLid(lid),
+        lidsForPhone: phone => this.lidMappingStore.findLidsForPhone(phone),
+      });
+      const base = {
+        sessionId,
+        chatId: In([...new Set([chatId, ...expanded])]),
+        waMessageId: Not(IsNull()),
+        timestamp: Not(IsNull()),
+      };
+      const received = { ...base, direction: MessageDirection.INCOMING, to: own };
+      const sent = { ...base, direction: MessageDirection.OUTGOING, from: own };
+      const where: FindOptionsWhere<Message>[] =
+        parseWaId(chatId).kind === 'group'
+          ? [{ ...received, author: Not(IsNull()) }, ...(receivedOnly ? [] : [sent])]
+          : receivedOnly
+            ? [received]
+            : [received, sent];
+      const newest: FindOneOptions<Message> = {
+        where,
+        order: { timestamp: 'DESC', createdAt: 'DESC' },
+        select: { id: true, waMessageId: true, chatId: true, direction: true, author: true, timestamp: true },
+      };
+      const row = await this.messageRepository.findOne(newest);
+      if (!row) return null;
+      // The lid the engine keys a lid-migrated chat by, read from the persisted mapping: the engine's
+      // own cache can lack it (#1901). A phone can map to more than one lid, so the lid the row is
+      // filed under wins, and a row filed under the phone takes the table's lid when it lists one. With
+      // two or more, for the chat or for the sender of a received group message, any one is a guess
+      // (the engine's cache would pick the oldest), so no write is keyed to the row at all.
+      const filed = parseWaId(row.chatId);
+      const lids = expanded.filter(candidate => parseWaId(candidate).kind === 'lid');
+      if (filed.kind !== 'lid' && lids.length > 1) return null;
+      const lid = filed.kind === 'lid' ? `${filed.userPart}@lid` : lids[0];
+      const sender =
+        parseWaId(chatId).kind === 'group' && row.direction === MessageDirection.INCOMING ? row.author : undefined;
+      const authorLids = sender ? await this.persistedLidsOf(sender) : [];
+      if (authorLids.length > 1) return null;
+      const authorLid = authorLids[0];
+      return {
+        id: row.waMessageId,
+        fromMe: row.direction === MessageDirection.OUTGOING,
+        ...(row.author ? { author: row.author } : {}),
+        timestamp: row.timestamp,
+        ...(lid ? { lid } : {}),
+        ...(authorLid ? { authorLid } : {}),
+      };
+    };
+  }
+
+  /** Every `<lid>@lid` the persisted mapping holds for a person (the lid itself for a lid). */
+  private async persistedLidsOf(jid: string): Promise<string[]> {
+    const parsed = parseWaId(jid);
+    if (parsed.kind === 'lid') return [`${parsed.userPart}@lid`];
+    if (parsed.kind !== 'user') return [];
+    return (await this.lidMappingStore.findLidsForPhone(parsed.userPart)).map(lid => `${lid}@lid`);
+  }
+  /**
    * Delete every message in a chat, keeping the chat itself. Resolves false when the engine could
-   * not act — an unknown chat, or on Baileys a chat with no known history to key the change to.
+   * not act — an unknown chat, or on Baileys a chat with no message in memory or stored to key the
+   * change to.
    * On success the gateway's stored copies of the chat's messages are removed too.
    */
   async clearChatMessages(id: string, chatId: string): Promise<boolean> {
@@ -1480,21 +1574,25 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     const engine = this.requireEngine(id);
 
     const cutoff = new Date();
-    const ok = await engine.clearChatMessages(chatId).finally(() => this.chatListings.drop(id));
+    const ok = await engine
+      .clearChatMessages(chatId, this.storedLastMessage(id, chatId, engine))
+      .finally(() => this.chatListings.drop(id));
     if (ok) await this.purgeStoredChat(id, chatId, cutoff);
     return ok;
   }
 
   /**
-   * Archive or unarchive a chat. Resolves false when the engine could not act — on Baileys a chat
-   * with no known history has no last message to key the app-state modification to. That is a
-   * defined outcome, not an error, so it is reported as `success: false` rather than a 500.
+   * Archive or unarchive a chat. Resolves false when the engine could not act. Baileys keys the
+   * change to the chat's newest message in memory, else the newest stored one, else sends it
+   * without one for a chat the session knows, which WhatsApp applies too.
    */
   async archiveChat(id: string, chatId: string, archive: boolean): Promise<boolean> {
     await this.findOne(id); // Verify session exists
     const engine = this.requireEngine(id);
 
-    return engine.archiveChat(chatId, archive).finally(() => this.chatListings.drop(id));
+    return engine
+      .archiveChat(chatId, archive, this.storedLastMessage(id, chatId, engine))
+      .finally(() => this.chatListings.drop(id));
   }
 
   /**
@@ -1526,7 +1624,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     const engine = this.requireEngine(id);
 
     const cutoff = new Date();
-    const ok = await engine.deleteChat(chatId).finally(() => this.chatListings.drop(id));
+    const ok = await engine
+      .deleteChat(chatId, this.storedLastMessage(id, chatId, engine))
+      .finally(() => this.chatListings.drop(id));
     if (ok) await this.purgeStoredChat(id, chatId, cutoff);
     return ok;
   }

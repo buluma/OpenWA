@@ -37,8 +37,10 @@ function makeHost(overrides: Partial<Record<keyof BaileysContactsHost, unknown>>
     isMarkedUnread: () => false,
     clearUnread: jest.fn(),
     lastMessage: () => null,
+    chatDeletedAt: () => null,
     getStoredMessages: () => Promise.resolve([]),
     toEngineJid,
+    chatJid: (jid: string) => toEngineJid(jid),
     ...overrides,
   } as unknown as BaileysContactsHost;
   const socket = host.getSocket();
