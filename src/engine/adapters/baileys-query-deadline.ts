@@ -3,16 +3,16 @@ import { EngineTransportError } from '../../common/errors/engine-transport.error
 /**
  * A deadline OpenWA owns, for Baileys calls whose outcome cannot be read from their return value.
  *
- * Baileys' `query()` catches its own `defaultQueryTimeoutMs` and RESOLVES `undefined` rather than
- * throwing (Socket/socket.js: "Catch timeout and return undefined instead of throwing"). Callers
- * downstream of that split two ways:
+ * Baileys gives up on a query WhatsApp never answers only at its own `defaultQueryTimeoutMs` (60 s); since 7.1 it
+ * then rejects with a 408 naming the query (see {@link isUnansweredQuery}) where 7.0 resolved `undefined`. Callers
+ * downstream split two ways:
  *
  *  - those that can still tell the cases apart from the value — `onWhatsApp` resolves `undefined`
  *    where a real answer is an array — and those check the value directly instead of using this;
  *  - those that cannot, because the library discards the result. Every group and profile WRITE is
  *    in this second group: `groupLeave`, `groupUpdateSubject`, `groupSettingUpdate` and their
- *    siblings all `await groupQuery(...)` and return void, so the call resolves identically whether
- *    WhatsApp confirmed the change or never answered at all.
+ *    siblings all `await groupQuery(...)` and return void, so before the library's own 60 s nothing
+ *    tells a change WhatsApp confirmed from one it has not answered.
  *
  * For the second group a clock is the only discriminator there is. Shape follows
  * `withInboundDownloadTimeout` (inbound-media-cap.ts): an unref'd timer, cleared in a `finally`,
@@ -35,11 +35,33 @@ export async function withQueryDeadline<T>(work: Promise<T>, timeoutMs: number, 
         timer.unref?.();
       }),
     ]);
+  } catch (error) {
+    // Baileys gave up on the query first (a caller budget past its 60 s): a 408 with no WhatsApp code a caller can
+    // classify, which would reach the client as a 500. A write that timed out (`promiseTimeout`, `data: { stack }`)
+    // stays as it is: its frame may be on the wire.
+    if (isUnansweredQuery(error)) throw new EngineTransportError(detail);
+    throw error;
   } finally {
     // clearTimeout tolerates undefined, so no guard — a guard here would be a branch no test can
     // reach, since the race always assigns the timer before it can settle.
     clearTimeout(timer);
   }
+}
+
+/**
+ * Baileys' rejection of a query WhatsApp never answered: since 7.1 `waitForMessage` throws a 408 naming the query
+ * (`data: { msgId, timeoutMs }`). A write that timed out (`promiseTimeout`) carries `{ stack }` instead, and an
+ * acknowledgement that never came carries no data, so neither reads as one.
+ */
+export function isUnansweredQuery(error: unknown): boolean {
+  const boom = error as { isBoom?: unknown; data?: unknown; output?: { statusCode?: unknown } } | null;
+  return (
+    boom?.isBoom === true &&
+    boom.output?.statusCode === 408 &&
+    typeof boom.data === 'object' &&
+    boom.data !== null &&
+    'msgId' in boom.data
+  );
 }
 
 /** {@link withQueryDeadline} for a write whose confirmation the library discards; the error names the operation. */

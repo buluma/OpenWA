@@ -1,3 +1,4 @@
+import { Boom } from '@hapi/boom';
 import type { WASocket } from '@whiskeysockets/baileys';
 import { BaileysGroups, BaileysGroupsHost } from './baileys-groups';
 import { BaileysContacts, BaileysContactsHost } from './baileys-contacts';
@@ -103,5 +104,49 @@ describe('profile writes report an unconfirmed write rather than success', () =>
     const updateProfileName = jest.fn().mockResolvedValue(undefined);
     await expect(contacts({ updateProfileName }, 500).setProfileName('Ada')).resolves.toBeUndefined();
     expect(updateProfileName).toHaveBeenCalledWith('Ada');
+  });
+});
+
+describe('Baileys 7.1 query waitForMessage timeouts', () => {
+  const queryTimedOut = () =>
+    new Boom('Timed out waiting for response to query tag-1', {
+      statusCode: 408,
+      data: { msgId: 'tag-1', timeoutMs: 60_000 },
+    });
+
+  it.each([
+    [
+      'a group write',
+      () =>
+        groups({ groupUpdateSubject: jest.fn().mockRejectedValue(queryTimedOut()) }, 500).setGroupSubject(
+          '123@g.us',
+          'X',
+        ),
+    ],
+    [
+      'a group invite join',
+      () =>
+        groups({ groupAcceptInvite: jest.fn().mockRejectedValue(queryTimedOut()) }, 500).joinGroupViaInviteCode('INV'),
+    ],
+    [
+      'a profile picture read',
+      () =>
+        contacts({ profilePictureUrl: jest.fn().mockRejectedValue(queryTimedOut()) }, 500).getProfilePicture(
+          '628111@c.us',
+        ),
+    ],
+    [
+      'a blocklist read',
+      () => contacts({ fetchBlocklist: jest.fn().mockRejectedValue(queryTimedOut()) }, 500).getBlockedContacts(),
+    ],
+  ])('maps query 408 { msgId } on %s to 503 EngineTransportError', async (_name, call) => {
+    await expect(call()).rejects.toBeInstanceOf(EngineTransportError);
+  });
+
+  it('leaves socket-write promiseTimeout (408 { stack }) unmapped', async () => {
+    const writeTimedOut = new Boom('Timed Out', { statusCode: 408, data: { stack: 'Error\n    at x' } });
+    await expect(
+      groups({ groupUpdateSubject: jest.fn().mockRejectedValue(writeTimedOut) }, 500).setGroupSubject('123@g.us', 'X'),
+    ).rejects.toBe(writeTimedOut);
   });
 });
