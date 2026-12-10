@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: after an API send to a phone number that went out to the contact's `@lid`, confirm the pair with WhatsApp off the send path, so the sent message shows in the chat listed under that `@lid` without waiting for the contact to reply; one query at a time, each pair asked about at most every 15 minutes, and none for 15 minutes after WhatsApp rate-limits one (upstream 0.33.0, without its storing of a send under another spelling of the number).
 - Baileys: a send, typing state or presence request to a phone id whose digits can be no phone number written with its country code (a leading 0 or 10, fewer than 5 digits or more than 20) no longer waits on a LID lookup WhatsApp leaves unanswered, 30 seconds and then mostly `503`; the recipient check answers at once, `400` when WhatsApp holds no account for the digits (upstream 0.35).
 - Baileys: a comment that the library upserts a second time once decrypted no longer reaches `message.received` as an ordinary message (upstream unreleased).
+- Baileys: `scripts/patch-baileys-event-buffer.js` keeps what the library's event buffer dropped while it batches events (on connect and around every node it processes): every `group.update` of a group in one window, including a change after a group snapshot, every RSVP to one event, and the lid to phone pairs of a history sync (upstream 0.31).
 
 ### Security
 

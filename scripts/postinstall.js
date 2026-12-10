@@ -31,7 +31,7 @@
  *      report what the page threw instead of `t: t`, gated the same way. It runs after the other
  *      two Client.js patchers (steps 2 and 5), so theirs still meet the tree they were written for.
  *  11. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
- *      newsletter-create parse fix. Steps 11-14 are the Baileys patches. Every patcher runs whenever
+ *      newsletter-create parse fix. Steps 11-15 are the Baileys patches. Every patcher runs whenever
  *      its script is present, whatever ENGINE_TYPE is set to.
  *  12. `node scripts/patch-baileys-pairing.js --best-effort` when present, preserving pre-login
  *      notification ACKs and refreshing pairing credentials. A partial patch remains fatal.
@@ -41,7 +41,9 @@
  *      that decrypts after a CIPHERTEXT stub is processed, not skipped as a repeat.
  *      Baileys 7.1.1 carries the media stream, media AbortSignal and app-state resync fixes, so
  *      their patchers are gone.
- *  15. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  15. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
+ *  16. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
  *
  * Structured like scripts/patch-wwebjs-201832.js: pure planning + injectable spawn, so the spec
@@ -176,6 +178,15 @@ function planSteps(root, env = process.env) {
       name: 'Baileys ciphertext retry processing (scripts/patch-baileys-ciphertext-retry.js --best-effort)',
       command: process.execPath,
       args: [baileysCiphertextRetryPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env },
+    });
+  }
+  const baileysEventBufferPatcher = path.join(root, 'scripts', 'patch-baileys-event-buffer.js');
+  if (fs.existsSync(baileysEventBufferPatcher)) {
+    steps.push({
+      name: 'Baileys event buffer merges (scripts/patch-baileys-event-buffer.js --best-effort)',
+      command: process.execPath,
+      args: [baileysEventBufferPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env },
     });
   }
