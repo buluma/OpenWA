@@ -97,6 +97,16 @@ export async function listChats(host: WwebjsEngineHost, context: string): Promis
 }
 
 /**
+ * A whatsapp-web.js mute end (epoch SECONDS, -1 = forever) as {@link ChatSummary.muteExpiration}: ms, 0 for a mute
+ * with no end, undefined when not muted. Shared with `chat.update`, so the event and the chat list never disagree.
+ */
+export function wwebjsMuteExpiration(muted: boolean, expiration: number | undefined): number | undefined {
+  if (!muted) return undefined;
+  const end = expiration ?? 0;
+  return end > 0 ? end * 1000 : 0;
+}
+
+/**
  * Chat-list operations extracted from WhatsAppWebJsAdapter. The adapter keeps the public methods as
  * thin forwarders and injects the shared host surface (./wwebjs-host) via closures, so the delegate
  * never touches lifecycle state directly. Presence (sendChatState) resolves the recipient through
@@ -145,11 +155,7 @@ export class WwebjsChats {
         // Chat.isMuted is the current verdict; muteExpiration is wwjs epoch SECONDS with -1 = forever.
         muted: Boolean(chat.isMuted),
         // Expose the expiry as ms (0 = indefinite), present only when muted, per ChatSummary.
-        muteExpiration: chat.isMuted
-          ? (chat.muteExpiration ?? 0) > 0
-            ? (chat.muteExpiration ?? 0) * 1000
-            : 0
-          : undefined,
+        muteExpiration: wwebjsMuteExpiration(Boolean(chat.isMuted), chat.muteExpiration),
       });
     }
 

@@ -27,6 +27,7 @@ export const SUBSCRIBABLE_EVENTS = [
   'status.received',
   'presence.update',
   'event.response',
+  'chat.update',
   'call.accepted',
   'call.rejected',
   'call.missed',

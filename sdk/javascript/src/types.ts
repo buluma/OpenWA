@@ -988,6 +988,7 @@ export type WebhookEvent =
   | 'session.restriction'
   | 'presence.update'
   | 'event.response'
+  | 'chat.update'
   | 'call.accepted'
   | 'call.rejected'
   | 'call.missed'

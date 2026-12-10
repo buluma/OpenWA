@@ -40,6 +40,8 @@ public enum WebhookEvent {
     PRESENCE_UPDATE,
     @SerializedName("event.response")
     EVENT_RESPONSE,
+    @SerializedName("chat.update")
+    CHAT_UPDATE,
     @SerializedName("call.accepted")
     CALL_ACCEPTED,
     @SerializedName("call.rejected")

@@ -94,6 +94,7 @@ export const WEBHOOK_EVENTS = [
   'session.restriction',
   'presence.update',
   'event.response',
+  'chat.update',
   'group.join',
   'group.leave',
   'group.update',

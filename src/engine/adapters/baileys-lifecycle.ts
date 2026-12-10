@@ -697,7 +697,7 @@ export class BaileysLifecycle {
           name: undefined,
         })),
       );
-      this.host.upsertChats(history.chats);
+      this.host.upsertChats(history.chats, true);
       this.host.addLidMappings(history.lidPnMappings ?? []);
       void this.host
         .captureHistoryMessages(history.messages ?? [])
