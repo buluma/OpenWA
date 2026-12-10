@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Dependencies
 
+- Override `unzipper` to `^0.12.5` (0.12.5 installed), closing GHSA-2756-j7rr-9464, a path traversal on archive extraction; `whatsapp-web.js` 1.34.7 pins 0.12.3 for its `RemoteAuth` strategy, which OpenWA does not use (upstream unreleased).
 - Update `engine.io` to 6.6.13, `socket.io-adapter` to 2.5.9 and `ws` to 8.23.1 in the gateway, closing high-severity advisories in Engine.IO (GHSA-v775-f652-7rv6, GHSA-c8pq-854x-25q2) and `ws` (GHSA-37g9-w4hg-h9qr); all three ship in the runtime tree, and the separate `ws` copy under `puppeteer-core` goes away (upstream 0.34).
 - Update `cross-spawn` to 7.1.2 in the gateway and dashboard lockfiles, closing its Windows command and argument injection advisories (GHSA-ghv9-86vm-4v8m, GHSA-w3gc-668g-rf8f, GHSA-m6qr-m48x-3xhh) (upstream 0.34).
 - Override `ws` to `^8.23.0` in the dashboard (8.23.1 installed), closing GHSA-37g9-w4hg-h9qr there; `engine.io-client` 6.6.8 still pins `ws` to 8.21.x (upstream 0.34).
