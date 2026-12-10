@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: an unread mark set by hand that a message received since replaced in the count is still undone by the read that covers the message, also after a history sync; a mark WhatsApp refuses to undo lists the chat with `-1` again (upstream 0.31).
 - Baileys: the replay of the session's own mark-read write that the event buffer delivers after the read returned no longer clears the count of a message that arrived meanwhile; the wait for it ends with the socket, or when the replay is dropped as a non-content message's count (upstream 0.31).
 - Baileys: a pin, mute, archive, read mark or timer synced under a chat's other spelling (`@lid` or phone) goes to the row the chat is listed under instead of adding a second row at the epoch, and the unarchive pair Baileys adds for a message creates no row under another spelling (upstream 0.31).
+- Baileys: a chat state write the database refused no longer stays in the cache as if stored, so a later equal write is not skipped as a no-op and a fold does not delete the twin rows that hold the only persisted copy (upstream 0.27).
 
 ### Security
 
