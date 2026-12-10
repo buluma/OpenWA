@@ -436,6 +436,50 @@ describe('BaileysAdapter lifecycle & status', () => {
     await expect(getMessage({ remoteJid: '628444@s.whatsapp.net', id: 'M2' })).resolves.toBe(content);
   });
 
+  it('never answers a retry with a message the account received, even from its own chat', async () => {
+    await newAdapter().initialize(noopCallbacks({}));
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+    const makeWASocket = jest.requireMock('@whiskeysockets/baileys').default as jest.Mock;
+    const [[{ getMessage }]] = makeWASocket.mock.calls as Array<
+      [
+        {
+          getMessage: (key: {
+            remoteJid?: string;
+            id?: string;
+            fromMe?: boolean;
+            participant?: string;
+          }) => Promise<unknown>;
+        },
+      ]
+    >;
+    const content = { conversation: 'what a member wrote' };
+    const group = '120363000@g.us';
+    const author = '628111@s.whatsapp.net';
+
+    // Baileys asks for a retried message as the account's own (fromMe), with the requester as participant.
+    fakeStore.getMessage.mockResolvedValue({
+      key: { remoteJid: group, participant: author, fromMe: false, id: 'M3' },
+      message: content,
+    });
+    await expect(
+      getMessage({ remoteJid: group, fromMe: true, id: 'M3', participant: '628222@s.whatsapp.net' }),
+    ).resolves.toBeUndefined();
+    await expect(
+      getMessage({ remoteJid: group, fromMe: true, id: 'M3', participant: author }),
+    ).resolves.toBeUndefined();
+    fakeStore.getMessage.mockResolvedValue({ key: { remoteJid: author, fromMe: false, id: 'M4' }, message: content });
+    await expect(
+      getMessage({ remoteJid: author, fromMe: true, id: 'M4', participant: author }),
+    ).resolves.toBeUndefined();
+
+    // A message the account sent is still answered, and a poll or event of another author named with fromMe false.
+    const own = { conversation: 'what the account wrote' };
+    fakeStore.getMessage.mockResolvedValue({ key: { remoteJid: author, fromMe: true, id: 'M5' }, message: own });
+    await expect(getMessage({ remoteJid: author, fromMe: true, id: 'M5' })).resolves.toBe(own);
+    fakeStore.getMessage.mockResolvedValue({ key: { remoteJid: author, fromMe: false, id: 'M6' }, message: content });
+    await expect(getMessage({ remoteJid: author, fromMe: false, id: 'M6' })).resolves.toBe(content);
+  });
+
   it("answers a retry by phone number for a phone-typed own message stored with the account's number beside the lid", async () => {
     await newAdapter().initialize(noopCallbacks({}));
     // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
@@ -2700,6 +2744,28 @@ describe('BaileysAdapter inbound fan-out', () => {
         expect.any(String),
         expect.objectContaining({ msgId: 'VOTE', contentType: 'pollUpdateMessage' }),
       );
+    });
+
+    it('live: drops a comment Baileys upserts again once it decrypted it', async () => {
+      const onMessage = jest.fn();
+      const adapter = newAdapter();
+      await adapter.initialize({ onMessage });
+      const text = (id: string) => ({
+        key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id },
+        message: { conversation: 'a comment' },
+        messageTimestamp: 1700000060,
+      });
+      fakeSock.fire('messages.upsert', {
+        type: 'notify',
+        messages: [{ ...text('COMMENT'), commentMetadata: { commentParentKey: { id: 'M1' } } }, text('PLAIN')],
+      });
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      expect(onMessage).toHaveBeenCalledTimes(1);
+      expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ id: 'PLAIN' }));
+      const stored = fakeStore.put.mock.calls as Array<[string, { key: { id: string } }]>;
+      expect(stored.map(([, m]) => m.key.id)).toEqual(['PLAIN']);
     });
 
     it('history sync: keeps only the real message', async () => {

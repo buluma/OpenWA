@@ -503,6 +503,12 @@ export class BaileysLifecycle {
         if (!stored) {
           return undefined;
         }
+        // Baileys asks for a retried message as the account's own (key.fromMe) and sends what this returns again
+        // under the account's identity, so such a lookup is answered only with a message the account sent. A vote or
+        // an RSVP names a poll or an event of another author with fromMe false, and is still read.
+        if (key.fromMe && stored.key.fromMe !== true) {
+          return undefined;
+        }
         // An RSVP to an event this account posted in a 1:1 chat names the event by its key as the guest
         // sees it, so its remoteJid is this account. Baileys rewrites reaction and poll keys to our side
         // but not event keys, so our own 1:1 message asked for under our own jid is that same chat.
