@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: a chat deleted on WhatsApp stays out of the chat list until a newer message re-creates it, and no chat write or receipt is keyed to a message from before the deletion. A message in the same second as the deletion is ordered against it, and a re-created chat keeps its unread count (upstream 0.27).
 - Baileys: the chat list previews the latest of two messages sent in the same second, and a read receipt or unread mark takes that one (upstream 0.26).
 - Baileys: after a restart the chat list is rebuilt from the messages the gateway stored: every chat with a stored message of the linked account is listed at once, groups included, with its newest stored message as its time and preview and an unsaved contact named by the pushname its newest received message came with. The read happens once per engine, before the socket opens, and takes at most `BAILEYS_SESSION_STORE_MAX_ENTRIES` chats. A chat deleted on the phone before deletion marks existed has none and is listed again while its messages are stored (upstream 0.27).
+- Baileys: the chat list previews the caption of a photo, video or document and the text of a disappearing or view-once message instead of a blank line, and a deleted message previews nothing (upstream 0.27).
+- Baileys: a chat list preview no longer takes an edit or delete sent by someone other than the message's author (a group delete from any member still counts), stays cleared when an edit reaches a message already deleted for everyone, and keeps the `@lid` and phone previews of one chat in step when a live edit or delete names the chat under the other id (upstream 0.27).
+- Baileys: a disappearing-timer change made while a chat is deleted is applied, a history record or message older than the change no longer sets the timer back, two chats of a recycled number keep their own timers, and a send to a phone mapped to more than one lid carries no timer (upstream 0.27).
+- Baileys: a contact lookup no longer answers with a contact of another identity kind that shares the same digits (upstream 0.26).
 
 ### Security
 
