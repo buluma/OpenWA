@@ -4904,9 +4904,9 @@ describe('BaileysAdapter media sends', () => {
   it('media sends reject with EngineNotReadyError before the connection is open', async () => {
     const adapter = newAdapter();
     await adapter.initialize({});
-    await expect(
-      adapter.sendImageMessage('x', { mimetype: 'image/png', data: PNG_BYTES }),
-    ).rejects.toBeInstanceOf(EngineNotReadyError);
+    await expect(adapter.sendImageMessage('x', { mimetype: 'image/png', data: PNG_BYTES })).rejects.toBeInstanceOf(
+      EngineNotReadyError,
+    );
   });
 });
 
