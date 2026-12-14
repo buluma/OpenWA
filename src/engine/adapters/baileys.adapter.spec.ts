@@ -1965,6 +1965,35 @@ describe('BaileysAdapter connection attempt refused at the WebSocket upgrade', (
     }
   });
 
+  // A close Baileys queues while the socket is being set up runs before connect()'s finally block, so the in-flight
+  // connect guard must be down by then: dropped as a duplicate, it would leave the session waiting on a dead socket.
+  it('schedules the next attempt for a close queued while the new socket was being set up', async () => {
+    const onReconnecting = jest.fn();
+    await startReconnectAttempt({ onReconnecting });
+    onReconnecting.mockClear();
+    baileys().default.mockImplementationOnce(() => {
+      fakeSock.resetEmitter();
+      // A promise job, not queueMicrotask, which the fake timers would hold back.
+      void Promise.resolve().then(() =>
+        fakeSock.fire('connection.update', {
+          connection: 'close',
+          lastDisconnect: { error: { output: { statusCode: 515 } } },
+        }),
+      );
+      return fakeSock;
+    });
+    fakeSock.fire('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 515 } } },
+    });
+    expect(onReconnecting).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(2_000); // the attempt whose socket closes during setup
+
+    expect(baileys().default).toHaveBeenCalledTimes(2);
+    expect(onReconnecting).toHaveBeenCalledTimes(2);
+  });
+
   it('ends a socket still connecting at the deadline exactly once', async () => {
     await startReconnectAttempt();
 

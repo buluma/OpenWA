@@ -600,6 +600,10 @@ export class BaileysLifecycle {
       cachedGroupMetadata: jid => this.groupMetadata.read(jid, () => sock.groupMetadata(jid)),
       logger: baileysLogger,
     });
+    // Clear the in-flight connect guard before exposing the new socket: a close queued in a
+    // microtask during socket setup runs before connect()'s finally block, and must not be
+    // dropped as a duplicate close.
+    this.connecting = false;
     this.sock = sock;
 
     this.connectingTimer = setTimeout(() => {
