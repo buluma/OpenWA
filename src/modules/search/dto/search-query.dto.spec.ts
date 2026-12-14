@@ -43,6 +43,12 @@ describe('SearchQueryDto', () => {
     );
   });
 
+  // PostgreSQL refuses U+0000 in a bound parameter.
+  it.each(['sessionId', 'chatId', 'from', 'type'] as const)('rejects a %s filter holding a NUL character', field => {
+    const errors = validateSync(fromQuery({ q: 'invoice', [field]: `bad${String.fromCharCode(0)}val` }));
+    expect(errors.map(e => [e.property, Object.keys(e.constraints ?? {})])).toEqual([[field, ['notContains']]]);
+  });
+
   it('rejects limit < 1 (@Min(1))', () => {
     const dto = fromQuery({ q: 'hello', limit: '0' });
     expect(validateSync(dto).some(e => e.property === 'limit')).toBe(true);

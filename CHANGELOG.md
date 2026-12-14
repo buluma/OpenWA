@@ -43,11 +43,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: the replay of the session's own mark-read write that the event buffer delivers after the read returned no longer clears the count of a message that arrived meanwhile; the wait for it ends with the socket, or when the replay is dropped as a non-content message's count (upstream 0.31).
 - Baileys: a pin, mute, archive, read mark or timer synced under a chat's other spelling (`@lid` or phone) goes to the row the chat is listed under instead of adding a second row at the epoch, and the unarchive pair Baileys adds for a message creates no row under another spelling (upstream 0.31).
 - Baileys: a chat state write the database refused no longer stays in the cache as if stored, so a later equal write is not skipped as a no-op and a fold does not delete the twin rows that hold the only persisted copy (upstream 0.27).
+- Baileys: a WebSocket upgrade a proxy or WhatsApp's edge refuses with HTTP 401, 403 or 440 is retried like any other dropped connection, instead of being taken for a logout (which deleted the stored credentials), a replaced connection or a banned account; Baileys 7.1.1 no longer forwards the event the old guard listened for (upstream 0.37).
+- Baileys: a close with no status while the library is not loaded no longer counts as a logout, a duplicate close while a reconnect is connecting no longer arms a timer that later tears down the new socket, and a close queued while the new socket is set up still schedules the next attempt (upstream unreleased).
+- Baileys: an unlink or a WhatsApp-side logout waits for the auth-state writes already in flight and fences later ones before removing the auth directory, which it retries on `ENOTEMPTY`; every logout exit, a failed one included, fences stored writes, and an ack merged into an upsert is dropped when an unlink fenced the store while its message was processed (upstream unreleased).
+- Baileys: a WhatsApp rate limit (code 429) on a send's recipient lookup stays a throttle, which the send breaker counts, instead of a plain not-sent failure; both answer `503` with nothing sent (upstream unreleased).
+- Baileys: with `BAILEYS_CHAT_STATE_CACHE_MAX=0` the chat-state store no longer grows a mark for every chat lookup that finds no row (upstream unreleased).
+- Baileys: `scripts/patch-baileys-status-ack.js` takes the per-address lock the library's message handler uses when it learns a status poster's other address, and stores the pairing and migrates sessions only when the stored pairing names another user; it refuses a tree an earlier version patched in another shape, asking for a reinstall (upstream 0.37).
+- Search: a `sessionId`, `chatId`, `from` or `type` filter holding a NUL character is refused with `400`, and the stats and template routes answer `404` for a session id holding one, instead of a PostgreSQL `500` (upstream unreleased).
 
 ### Security
 
 - Baileys: a retry receipt is answered only with a message the account sent, so a forged receipt can no longer make the account send a message it received again under its own identity (upstream unreleased).
 - Baileys 7.1.1 verifies the server's certificate in the Noise handshake, checks a downloaded media file against its MAC and fetches media from WhatsApp media hosts only, and libsignal 7 no longer prints Signal sessions to the process output (upstream unreleased).
+- SSRF guard: an IPv6 address with a zone id (`fe80::1%eth0`, or a 6to4 form of a loopback address such as `2002:7f00:1::%eth0`), and any IPv6 that does not expand, is blocked; the zone id stopped its embedded IPv4 from being checked (upstream unreleased).
+- Storage import: the body of a link or directory entry in an archive counts against `STORAGE_IMPORT_MAX_BYTES` and `STORAGE_IMPORT_MAX_TOTAL_BYTES`, so a crafted archive can no longer carry any amount of data past them (upstream unreleased).
+- Image: Node.js 22.23.4 to 22.24.0, a security release for the `http`, `http2`, `https`, `tls`, `crypto` and `permission` modules (upstream 0.37).
 
 ### Dependencies
 

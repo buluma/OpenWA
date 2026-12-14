@@ -20,7 +20,7 @@ FROM oven/bun:1.4.4 AS bun-cli-target
 # security-scan.yml fails once the pin differs from what the tag serves and either the tag has
 # served that image for 7 or more days, or for 3 or more days with the pin last changed 28 or more
 # days ago. Update both stages together.
-FROM --platform=$BUILDPLATFORM docker.io/node:22-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS builder
+FROM --platform=$BUILDPLATFORM docker.io/node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS builder
 COPY --from=bun-cli-build /usr/local/bin/bun /usr/local/bin/bun
 
 WORKDIR /app
@@ -69,7 +69,7 @@ RUN bun run build && bun run dashboard:ci && bun run dashboard:build && rm -f di
 
 # ===== Stage 2: Production =====
 # Same digest-pinned node:22-slim base as the builder stage.
-FROM docker.io/node:22-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS production
+FROM docker.io/node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS production
 COPY --from=bun-cli-target /usr/local/bin/bun /usr/local/bin/bun
 
 # Run the app with production defaults from the first boot: an unset NODE_ENV selects the

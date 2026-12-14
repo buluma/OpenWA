@@ -80,19 +80,18 @@ const MAP_REPLACE = `    // ${MARKER}.
         if (isJidStatusBroadcast(node.attrs.from) && node.attrs.participant) {
             try {
                 const { fullMessage: msg, decrypt } = decryptMessageNode(node, authState.creds.me.id, authState.creds.me.lid || '', signalRepository, logger);
-                // As handleMessage does: learn the poster's other address, so a session kept under it is found
+                // As handleMessage does: learn the poster's other address under the same per-address lock, and store
+                // and migrate only when the stored pairing differs. Unlike handleMessage it reads the store alone: a
+                // status is never retried, so it must not wait on, or fail with, a lookup of an unknown number.
                 const alt = msg.key.remoteJidAlt;
                 if (alt) {
-                    if (jidDecode(alt)?.server === 'lid') {
-                        if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
-                            await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: msg.key.participant }]);
-                            await signalRepository.migrateSession(msg.key.participant, alt);
+                    await lidMigrationLocks.withLock({ namespace: 'lid-migration', id: alt }, async () => {
+                        const [lid, pn] = jidDecode(alt)?.server === 'lid' ? [alt, msg.key.participant] : [msg.key.participant, alt];
+                        if (!areJidsSameUser(await signalRepository.lidMapping.getPNForLID(lid), pn)) {
+                            await signalRepository.lidMapping.storeLIDPNMappings([{ lid, pn }]);
+                            await signalRepository.migrateSession(pn, lid);
                         }
-                    }
-                    else {
-                        await signalRepository.lidMapping.storeLIDPNMappings([{ lid: msg.key.participant, pn: alt }]);
-                        await signalRepository.migrateSession(alt, msg.key.participant);
-                    }
+                    });
                 }
                 await messageMutex.mutex(msg.key.remoteJid ?? '__no-chat__', async () => {
                     await decrypt();
@@ -127,6 +126,16 @@ const SITES = [
   ['status handler', HANDLER_FIND, HANDLER_REPLACE],
 ];
 
+const occurrences = (source, text) => source.split(text).length - 1;
+
+/**
+ * Whether both edits are in the tree as this patch writes them: the marker alone is not enough, as the one a tree
+ * patched by an earlier version of this patch carries too, with a handler or a registration of another shape.
+ */
+function isCurrent(source) {
+  return occurrences(source, MAP_REPLACE) === 1 && occurrences(source, HANDLER_REPLACE) === 1;
+}
+
 /** Apply the transform. Returns {skipped, reason} or {note}, never a partial write. */
 function applyStatusAckPatch(baileysDir = DEFAULT_BAILEYS) {
   const file = path.join(baileysDir, RECV_PATH);
@@ -134,14 +143,21 @@ function applyStatusAckPatch(baileysDir = DEFAULT_BAILEYS) {
     throw new Error(`@whiskeysockets/baileys ${RECV_PATH} not found at ${file}`);
   }
   const source = fs.readFileSync(file, 'utf8');
-  if (source.includes(MARKER)) {
+  if (isCurrent(source)) {
     return { skipped: true, reason: 'already patched' };
   }
+  if (source.includes(MARKER)) {
+    throw new Error(
+      `${RECV_PATH} carries this patch in another shape than the one this version writes, which only a tree patched ` +
+        'by an earlier version leaves; no files written. ' +
+        'Reinstall @whiskeysockets/baileys (`rm -rf node_modules/@whiskeysockets/baileys && npm ci`) and re-run.',
+    );
+  }
   for (const [label, find] of SITES) {
-    const occurrences = source.split(find).length - 1;
-    if (occurrences !== 1) {
+    const found = occurrences(source, find);
+    if (found !== 1) {
       throw new Error(
-        `expected exactly 1 ${label} site in ${RECV_PATH}, found ${occurrences}; ` +
+        `expected exactly 1 ${label} site in ${RECV_PATH}, found ${found}; ` +
           'the upstream shape changed, so check how the library answers a <status> stanza before removing this patcher',
       );
     }
@@ -172,14 +188,15 @@ function run() {
 if (require.main === module) run();
 
 /**
- * The stand-down branch above as a predicate, for the startup guard (engine-patch-status.ts): this
- * patch's marker. The library's own handler answers the stanza another way, so its tree reads as not
- * applied. Unreadable reads as applied, like the siblings.
+ * The stand-down branch above as a predicate, for the startup guard (engine-patch-status.ts): both edits
+ * as this patch writes them. The library's own handler answers the stanza another way, and a tree an earlier
+ * version patched answers it in a shape this one no longer writes, so both read as not applied. Unreadable
+ * reads as applied, like the siblings.
  */
 function isApplied(baileysDir = DEFAULT_BAILEYS) {
   try {
     const source = fs.readFileSync(path.join(baileysDir, RECV_PATH), 'utf8');
-    return source.includes(MARKER);
+    return isCurrent(source);
   } catch {
     return true;
   }

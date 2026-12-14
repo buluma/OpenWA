@@ -1171,6 +1171,9 @@ export class BaileysMessaging {
         numberId = await this.resolveNumberIdCached(jid, sock);
       } catch (error) {
         if (this.host.getSocketOrNull() !== sock) throw new EngineNotReadyError();
+        // A rate limit stays a throttle, which the send breaker counts; nothing was sent either way.
+        const mapped = mapSendRefusal(error);
+        if (mapped instanceof EngineThrottledError) throw mapped;
         throw new EngineNotSentError(`WhatsApp could not check the recipient before send: ${String(error)}`);
       }
       if (this.host.getSocketOrNull() !== sock) throw new EngineNotReadyError();

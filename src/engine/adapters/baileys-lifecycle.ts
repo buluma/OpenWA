@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as fs from 'fs';
-import type { ClientRequest, IncomingMessage } from 'http';
+import type { ClientRequest } from 'http';
 import type { Agent } from 'https';
 import type { Socket } from 'net';
 import * as qrcode from 'qrcode';
@@ -15,7 +15,7 @@ import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error'
 import { createProxyDispatcher, hasUnauthenticatableSocks4Credentials } from '../../common/security/proxy-dispatcher';
 import { type createLogger } from '../../common/services/logger.service';
 import { BaileysAdapterConfig } from '../types/baileys.types';
-import { useAtomicMultiFileAuthState } from './baileys-auth-store';
+import { drainAuthFolder, useAtomicMultiFileAuthState } from './baileys-auth-store';
 import { createBaileysLogger } from './baileys-logger';
 import { GroupMetadataCache, groupMetadataCacheTtlMs } from './baileys-group-metadata-cache';
 import { BaileysVersionResolver } from './baileys-version-resolver';
@@ -64,6 +64,22 @@ const BAILEYS_LOGOUT_ACK_TIMEOUT_MS = 8_000;
  * still connecting, so it never cuts into a login or a socket waiting for its QR to be scanned.
  */
 const BAILEYS_WS_CONNECTING_DEADLINE_MS = 60_000;
+
+/**
+ * ws's error for a WebSocket upgrade answered with an HTTP status instead of 101. Baileys closes with that status
+ * as the code of a Boom whose `data` is this error, while a verdict WhatsApp gives on an open connection (a failure
+ * or stream error frame) carries the frame there.
+ */
+const UPGRADE_REFUSED = /^Unexpected server response: \d+$/;
+
+/**
+ * Whether a close is the edge or a proxy refusing the upgrade. Its status is the HTTP one, so a 401, 403 or 440 shares
+ * a code with the verdicts that end a session, though WhatsApp has said nothing about the account.
+ */
+function isRefusedUpgrade(error: unknown): boolean {
+  const message = (error as { data?: { message?: unknown } } | undefined)?.data?.message;
+  return typeof message === 'string' && UPGRADE_REFUSED.test(message);
+}
 
 /** Bound on an HTTP(S) proxy's CONNECT reply, matching Baileys' default connectTimeoutMs. */
 const PROXY_CONNECT_TIMEOUT_MS = 20_000;
@@ -294,6 +310,10 @@ export class BaileysLifecycle {
   }
   private readonly versionResolver: BaileysVersionResolver;
   private connecting = false;
+  /** Active auth-state instances opened by this lifecycle, fenced and drained before wiping authPath. */
+  private readonly authClosers = new Set<() => Promise<void>>();
+  /** In-flight drain promises from auth states already fenced ahead of clearAuthState(). */
+  private readonly authDrains = new Set<Promise<void>>();
   private reconnectAttempts = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   /** The current socket's BAILEYS_WS_CONNECTING_DEADLINE_MS backstop. */
@@ -402,6 +422,10 @@ export class BaileysLifecycle {
   }
 
   private async connectInner(): Promise<void> {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     this.setStatus(EngineStatus.INITIALIZING);
     // Build the egress proxy agent BEFORE any auth-state I/O so an unusable proxy value fails the
     // session (engine_error) instead of silently connecting direct (#859).
@@ -420,11 +444,15 @@ export class BaileysLifecycle {
       }
     }
     const b = await this.loadLib();
-    const { state, saveCreds } = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+    const auth = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+    const { state, saveCreds } = auth;
+    const closeAuth = typeof auth.close === 'function' ? auth.close : undefined;
+    if (closeAuth) this.authClosers.add(closeAuth);
     // A teardown during those loads already closed the dispatcher: the lookup would build a new one
     // that nothing closes and send the stopped session's requests through its proxy. One during the
     // lookup aborts it, and the latch check below bails.
     if (this.intentionalClose) {
+      this.fenceAuthState(closeAuth);
       return;
     }
     // A new engine starts with no chats (see BaileysSessionStore). The first connect lists the stored ones
@@ -437,6 +465,7 @@ export class BaileysLifecycle {
       if (me) {
         await this.seedStoredPreviews(userPart(me));
         if (this.intentionalClose) {
+          this.fenceAuthState(closeAuth);
           return;
         }
       }
@@ -464,6 +493,7 @@ export class BaileysLifecycle {
     // C2: resurrect-after-stop guard — if disconnect/logout/destroy ran during the awaits above,
     // bail now so we don't create a live socket for a session that was intentionally stopped.
     if (this.intentionalClose) {
+      this.fenceAuthState(closeAuth);
       return;
     }
 
@@ -480,6 +510,10 @@ export class BaileysLifecycle {
         void previous.end(undefined);
       } catch {
         // end() may already have run from Baileys' own close handler — a safe no-op.
+      }
+      // The previous socket's auth state writes nothing more: only this connect's instance stays open.
+      for (const priorClose of [...this.authClosers]) {
+        if (priorClose !== closeAuth) this.fenceAuthState(priorClose);
       }
     }
 
@@ -580,17 +614,12 @@ export class BaileysLifecycle {
       cachedGroupMetadata: jid => this.groupMetadata.read(jid, () => sock.groupMetadata(jid)),
       logger: baileysLogger,
     });
+    // Clear the in-flight connect guard before exposing the new socket: a close queued in a
+    // microtask during socket setup runs before connect()'s finally block, and must not be
+    // dropped as a duplicate close.
+    this.connecting = false;
     this.sock = sock;
 
-    // Baileys re-emits ws's 'unexpected-response', and any listener there stops ws from aborting the
-    // handshake itself: an upgrade answered with anything but 101 (a 503 from WhatsApp's edge or from a
-    // session proxy) leaves the socket CONNECTING for good, and the session at INITIALIZING with no
-    // retry (#1546). Ending it emits the close that handleConnectionUpdate logs, backs off and retries.
-    // A plain Error on purpose: a Boom carrying the HTTP status would turn a 401, 403 or 440 upgrade
-    // response into the terminal close of the same code.
-    sock.ws.on('unexpected-response', (_req: ClientRequest, res: IncomingMessage) => {
-      void sock.end(new Error(`WebSocket upgrade refused (HTTP ${res.statusCode})`));
-    });
     this.connectingTimer = setTimeout(() => {
       if (this.sock === sock && sock.ws.isConnecting) {
         void sock.end(new Error(`WebSocket still connecting after ${BAILEYS_WS_CONNECTING_DEADLINE_MS} ms`));
@@ -792,6 +821,10 @@ export class BaileysLifecycle {
     }
 
     if (connection === 'open') {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
+      }
       clearTimeout(this.connectingTimer);
       this.qrCode = null;
       this.phoneNumber = this.host.extractPhone(this.sock?.user?.id);
@@ -821,13 +854,16 @@ export class BaileysLifecycle {
       this.cancelAddressbookRestore();
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
         ?.statusCode;
+      // The code the terminal branches below act on. A refused upgrade keeps its HTTP status for the log and the
+      // reconnect callback, but it is no verdict on the account: it retries with backoff like any other drop.
+      const verdictCode = isRefusedUpgrade(lastDisconnect?.error) ? undefined : statusCode;
 
       if (this.intentionalClose) {
         this.setStatus(EngineStatus.DISCONNECTED);
         return;
       }
 
-      if (statusCode === this.lib?.DisconnectReason.loggedOut) {
+      if (verdictCode === (this.lib?.DisconnectReason.loggedOut ?? 401)) {
         // Credentials invalidated — terminal. Re-linking requires a fresh QR/pairing, so the now-dead
         // multi-file auth dir MUST be wiped: otherwise the next connect() reloads the stale creds and
         // Baileys silently retries them instead of emitting a new QR, leaving the session stuck (no QR).
@@ -835,7 +871,7 @@ export class BaileysLifecycle {
         return;
       }
 
-      if (statusCode === (this.lib?.DisconnectReason.connectionReplaced ?? 440)) {
+      if (verdictCode === (this.lib?.DisconnectReason.connectionReplaced ?? 440)) {
         // Another live instance took over this account. Reconnecting
         // would fight it — two instances endlessly replacing each other — so this is terminal:
         // the operator stops the other instance, then starts this session again (onError = terminal
@@ -848,7 +884,7 @@ export class BaileysLifecycle {
         return;
       }
 
-      if (statusCode === (this.lib?.DisconnectReason.forbidden ?? 403)) {
+      if (verdictCode === (this.lib?.DisconnectReason.forbidden ?? 403)) {
         // The account itself was rejected by WhatsApp (banned/blocked — an authorization-level
         // refusal that must not be retried). Retrying forever is pointless and risks worsening
         // the account's standing, so this is terminal like 440. Auth state is NOT cleared (unlike
@@ -888,9 +924,9 @@ export class BaileysLifecycle {
       // closes Baileys can emit per drop do not flap onStateChanged.
       this.setStatus(EngineStatus.INITIALIZING);
 
-      // Duplicate close while a reconnect timer is already pending — ignore it WITHOUT burning an
-      // attempt (Baileys can emit more than one close per drop; the increment must come after this).
-      if (this.reconnectTimer) {
+      // Duplicate close while a reconnect is already in flight or scheduled: ignore it without
+      // burning an attempt or arming a timer that would later disconnect the newly opened socket.
+      if (this.connecting || this.reconnectTimer) {
         return;
       }
 
@@ -1124,10 +1160,11 @@ export class BaileysLifecycle {
         throw new Error('WhatsApp did not acknowledge the unlink request');
       }
 
-      // Acknowledged. End/null the captured socket, clear live call handles, and drop to
-      // DISCONNECTED before the awaited cleanup so no send/path observes a half-torn-down socket.
+      // Acknowledged. Fence pending inbound work, end/null the captured socket, clear live call
+      // handles, and drop to DISCONNECTED before the awaited cleanup so no send/path observes a
+      // half-torn-down socket.
       this.localSocketShutdown(sourceSock);
-      this.host.fenceStoredWrites();
+      this.fenceAuthStates();
       // A refused link's account wrote nothing to the session's stores (see above): they stay, as what the session
       // kept for its bound account does.
       if (!options.refusedLink) await this.clearStoredAccountState();
@@ -1164,6 +1201,7 @@ export class BaileysLifecycle {
    * every logout exit so the service's 502 genuinely means "stopped locally, operation incomplete".
    */
   private localSocketShutdown(sourceSock: WASocket): void {
+    this.host.fenceStoredWrites();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -1208,6 +1246,7 @@ export class BaileysLifecycle {
     this.host.fenceStoredWrites();
     void dead?.end(undefined);
     this.closeFetchDispatcher();
+    this.fenceAuthStates();
 
     const cleanup = (async (): Promise<void> => {
       try {
@@ -1290,6 +1329,33 @@ export class BaileysLifecycle {
     await chatStateStore?.clearSession(sessionId).catch(warn('chat states'));
   }
 
+  /** Synchronously fence one auth-state instance and track its drain promise until settled. */
+  private fenceAuthState(close: (() => Promise<void>) | undefined): void {
+    if (!close) return;
+    this.authClosers.delete(close);
+    const drain = close().catch(() => undefined);
+    this.authDrains.add(drain);
+    void drain.finally(() => this.authDrains.delete(drain));
+  }
+
+  /** Synchronously fence every active auth-state instance so no queued or future write touches authPath. */
+  private fenceAuthStates(): void {
+    for (const close of [...this.authClosers]) {
+      this.fenceAuthState(close);
+    }
+  }
+
+  /** Fence all active auth-state instances and wait for every in-flight write under authPath to finish. */
+  private async drainAuthStates(): Promise<void> {
+    this.fenceAuthStates();
+    if (this.authDrains.size > 0) {
+      await Promise.allSettled([...this.authDrains]);
+    }
+    if (typeof drainAuthFolder === 'function') {
+      await drainAuthFolder(this.host.authPath);
+    }
+  }
+
   /**
    * Delete this session's on-disk multi-file auth state (`authDir/sessionId`). Required after a terminal
    * logout: Baileys would otherwise reload the now-invalid creds on the next connect() and retry them
@@ -1299,8 +1365,9 @@ export class BaileysLifecycle {
    * is incomplete), not be swallowed.
    */
   private async clearAuthState(): Promise<void> {
+    await this.drainAuthStates();
     try {
-      await fs.promises.rm(this.host.authPath, { recursive: true, force: true });
+      await fs.promises.rm(this.host.authPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
       this.host.logger.log('Cleared Baileys auth state', { authPath: this.host.authPath });
     } catch (err) {
       this.host.logger.warn('Failed to clear Baileys auth state', {

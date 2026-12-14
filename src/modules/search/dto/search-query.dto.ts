@@ -4,6 +4,7 @@ import { Type } from 'class-transformer';
 import { MessageDirection } from '../../message/entities/message.entity';
 import type { MessageType } from '../../../engine/interfaces/whatsapp-engine.interface';
 import { ToStrictNumber, ToStrictString } from '../../../common/utils/strict-boolean';
+import { NoNulCharacter } from '../../../common/validation/no-nul-character';
 import { SEARCH_OFFSET_MAX, SEARCH_QUERY_MAX_LENGTH, SEARCH_TERMS_MAX } from '../search.constants';
 
 /**
@@ -33,6 +34,7 @@ export class SearchQueryDto {
   @IsOptional()
   @ToStrictString()
   @IsString()
+  @NoNulCharacter()
   sessionId?: string;
 
   @ApiPropertyOptional({
@@ -42,6 +44,7 @@ export class SearchQueryDto {
   @IsOptional()
   @ToStrictString()
   @IsString()
+  @NoNulCharacter()
   chatId?: string;
 
   @ApiPropertyOptional({
@@ -51,6 +54,7 @@ export class SearchQueryDto {
   @IsOptional()
   @ToStrictString()
   @IsString()
+  @NoNulCharacter()
   from?: string;
 
   @ApiPropertyOptional({ enum: MessageDirection, description: 'incoming | outgoing' })
@@ -61,6 +65,7 @@ export class SearchQueryDto {
   @ApiPropertyOptional({ description: 'Message type filter (compared against stored messages.type)' })
   @IsOptional()
   @IsString()
+  @NoNulCharacter()
   // `MessageType` is a string-literal union type alias, not a runtime enum, so @IsEnum can't validate
   // it. @IsString() accepts any string; the provider matches it against stored messages.type values.
   type?: MessageType;
