@@ -92,6 +92,8 @@ import type { ChatRowActions } from '../components/chats/chatActionItems';
 import { ChatActions } from '../components/chats/ChatRowMenu';
 import { Modal } from '../components/Modal';
 import { pauseOtherMedia } from '../utils/mediaPlayback';
+import { useMessageAlerts } from '../hooks/useMessageAlerts';
+import { alertContent, shouldAlert } from '../utils/messageAlerts';
 import './Chats.css';
 
 // Quiet window for coalescing mark-as-read RPCs (see markReadCoalescer below).
@@ -810,6 +812,19 @@ export function Chats() {
     return () => document.removeEventListener('visibilitychange', sendWithheldRead);
   }, [selectedSessionId, markChatRead, markRowRead, canWrite, withheldReads]);
 
+  // A notification's click opens its chat, if the page still shows that session and the list holds the chat.
+  const openChatFromAlert = useCallback((sessionId: string, chatId: string) => {
+    if (sessionId !== selectedSessionRef.current) return;
+    const chat = chatsRef.current.find(c => c.id === chatId);
+    if (!chat) return;
+    setActiveTab('chats');
+    setActiveChannel(null);
+    setActiveStatusContactId(null);
+    setActiveChat(chat);
+  }, []);
+  const messageAlerts = useMessageAlerts(selectedSessionId, openChatFromAlert);
+  const { alert: announceMessage } = messageAlerts;
+
   const handleIncomingMessage = useCallback(
     (event: { sessionId: string; message: Record<string, unknown> }) => {
       if (event.sessionId !== selectedSessionId) return;
@@ -875,6 +890,18 @@ export function Chats() {
         // A contact message's body is the raw vCard; show a short label instead.
         contactLabel: `👤 ${t('chats.media.contact')}`,
       };
+      // Judged against the row as it was before this message, which is the chat's mute and archive.
+      const listed = chatsRef.current.find(c => c.id === newMsg.chatId);
+      const attended = document.visibilityState === 'visible' && document.hasFocus();
+      if (shouldAlert(newMsg, { chat: listed, openChatId: activeChat?.id, attended, now: Date.now() })) {
+        const { title, body } = alertContent(
+          newMsg,
+          listed,
+          type => `[${t(`chats.messageType.${type}`, { defaultValue: type })}]`,
+        );
+        announceMessage({ sessionId: event.sessionId, messageId: newMsg.id, chatId: newMsg.chatId, title, body });
+      }
+
       liveRowsRef.current.set(newMsg.chatId, chatsRequestRef.current);
       const { needsSidebarRefetch } = applyIncomingToChatList(chatsRef.current, newMsg, listOptions);
       setChats(prevChats => applyIncomingToChatList(prevChats, newMsg, listOptions).chats);
@@ -892,6 +919,7 @@ export function Chats() {
       onMessageAppended,
       queryClient,
       t,
+      announceMessage,
     ],
   );
 
@@ -1887,6 +1915,7 @@ export function Chats() {
             onSearchQueryChange={setSearchQuery}
             onComposeStatus={() => setComposeOpen(true)}
             onNewChat={canWrite ? () => setShowNewChat(true) : undefined}
+            messageAlerts={{ enabled: messageAlerts.enabled, onToggle: messageAlerts.toggle }}
             newChatPanel={
               canWrite && showNewChat ? (
                 <NewChatPanel

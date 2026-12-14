@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Archive,
   ArrowLeft,
+  Bell,
   BellOff,
   CircleDashed,
   Loader2,
@@ -35,6 +36,8 @@ interface ChatSidebarProps {
   onSearchQueryChange: (query: string) => void;
   onComposeStatus: () => void;
   formatChatTime: (timestamp?: number) => string;
+  /** New-message alerts (a tone and a browser notification) for the session shown, turned on and off by the bell. */
+  messageAlerts?: { enabled: boolean; onToggle: () => void };
   /** Opens the new-chat panel; absent for a key that cannot write. */
   onNewChat?: () => void;
   /** The new-chat panel, rendered in place of the lists while it is open. */
@@ -86,6 +89,7 @@ function ChatSidebar({
   onSearchQueryChange,
   onComposeStatus,
   formatChatTime,
+  messageAlerts,
   onNewChat,
   newChatPanel,
   chatsTab,
@@ -244,6 +248,18 @@ function ChatSidebar({
               onChange={e => onSearchQueryChange(e.target.value)}
             />
           </div>
+          {messageAlerts && (
+            <button
+              type="button"
+              className={`icon-btn chat-new-button ${messageAlerts.enabled ? 'active' : ''}`}
+              onClick={messageAlerts.onToggle}
+              title={t('chats.alerts.toggle')}
+              aria-label={t('chats.alerts.toggle')}
+              aria-pressed={messageAlerts.enabled}
+            >
+              {messageAlerts.enabled ? <Bell size={20} /> : <BellOff size={20} />}
+            </button>
+          )}
           {onNewChat && (
             <button
               type="button"
