@@ -272,6 +272,40 @@ export async function importFromStream(
       fail(err);
     });
 
+    // A skipped entry's body is drained, and still counted against the per-entry and total caps: a link entry can
+    // carry a body as large as a file's.
+    const drainSkippedEntry = (stream: Readable, label: string, onEnd: () => void): void => {
+      let skippedBytes = 0;
+      let skipAborted = false;
+      stream.on('data', (chunk: Buffer) => {
+        if (skipAborted || settled) return;
+        skippedBytes += chunk.length;
+        totalBytes += chunk.length;
+        if (skippedBytes > maxEntryBytes) {
+          skipAborted = true;
+          stream.resume();
+          fail(
+            new Error(
+              `Import aborted: entry "${label}" exceeds the ${maxEntryBytes}-byte per-entry cap (STORAGE_IMPORT_MAX_BYTES)`,
+            ),
+          );
+        } else if (totalBytes > maxTotalBytes) {
+          skipAborted = true;
+          stream.resume();
+          fail(
+            new Error(
+              `Import aborted: archive exceeds the ${maxTotalBytes}-byte total cap (STORAGE_IMPORT_MAX_TOTAL_BYTES)`,
+            ),
+          );
+        }
+      });
+      stream.on('end', () => {
+        if (skipAborted || settled) return;
+        onEnd();
+      });
+      stream.resume();
+    };
+
     extract.on('entry', (header, stream, next) => {
       if (settled) {
         stream.resume();
@@ -285,9 +319,10 @@ export async function importFromStream(
       // Only regular files are media. A directory or link entry carries no content, and writing it
       // through putFile would store an empty file over any existing object with that key.
       if (header.type !== 'file' && header.type !== 'contiguous-file') {
-        logger.debug(`Skipped ${header.type ?? 'unknown'} entry: ${header.name}`);
-        stream.on('end', () => next());
-        stream.resume();
+        drainSkippedEntry(stream, header.name, () => {
+          logger.debug(`Skipped ${header.type ?? 'unknown'} entry: ${header.name}`);
+          next();
+        });
         return;
       }
       // An archive packed with `tar -C dir .` names every entry `./…`; the export's keys have no such
