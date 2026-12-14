@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Baileys: a send whose recipient lookup WhatsApp never answers fails with `503` after a minute, with nothing sent and a keyed send's `Idempotency-Key` freed. Editing or deleting a channel message waits for WhatsApp's acknowledgement, answering `403` when WhatsApp refuses it and `503` when none arrives within a minute or while an earlier change of that message still awaits one (upstream unreleased).
 - Baileys: `scripts/patch-baileys-ciphertext-retry.js` lets a message that decrypts only on a retry update its chat (unread count, unarchive) and report its RSVP, which 7.1.1 skips as a repeat (upstream unreleased).
 - Baileys: an image send or image status whose picture the decoder cannot read, such as an SVG or bytes that are no image, answers `400` with nothing sent. The library skipped the thumbnail of such a file and sent it anyway, so the recipient got a broken image (upstream unreleased, without its 50M-pixel cap: sharp's own limit of 268,402,689 pixels still applies).
+- Image (amd64): Chrome for Testing 156.0.8078.47 to 159.0.8154.59, the current Stable, for the browser security fixes released since. A rollback of an amd64 image to an earlier build deletes the stored whatsapp-web.js logins unless `sessions/` is restored from a backup taken before the first start on this one; Baileys sessions and images built with `WITH_BROWSER=false` are unaffected (upstream 0.37).
 
 ### Fixed
 
@@ -59,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SSRF guard: an IPv6 address with a zone id (`fe80::1%eth0`, or a 6to4 form of a loopback address such as `2002:7f00:1::%eth0`), and any IPv6 that does not expand, is blocked; the zone id stopped its embedded IPv4 from being checked (upstream unreleased).
 - Storage import: the body of a link or directory entry in an archive counts against `STORAGE_IMPORT_MAX_BYTES` and `STORAGE_IMPORT_MAX_TOTAL_BYTES`, so a crafted archive can no longer carry any amount of data past them (upstream unreleased).
 - Image: Node.js 22.23.4 to 22.24.0, a security release for the `http`, `http2`, `https`, `tls`, `crypto` and `permission` modules (upstream 0.37).
+- Image (amd64): the Chrome for Testing archive is downloaded directly and checked against a pinned sha256 before it is unpacked; `puppeteer browsers install` checked no hash (upstream 0.37).
 
 ### Dependencies
 

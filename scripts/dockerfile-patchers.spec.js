@@ -21,13 +21,15 @@ const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
 // The production stage's instructions, comment lines dropped and continuation lines joined. Searching
 // the whole file let a RUN line, a comment or the builder stage stand in for the instruction a test
 // names, so a patcher dropped from the production COPY still passed.
-const production = dockerfile
-  .slice(dockerfile.search(/^FROM .* AS production$/m))
-  .split('\n')
-  .filter(line => !line.trimStart().startsWith('#'))
-  .join('\n')
-  .replace(/\\\n/g, ' ')
-  .split('\n');
+const productionOf = text =>
+  text
+    .slice(text.search(/^FROM .* AS production$/m))
+    .split('\n')
+    .filter(line => !line.trimStart().startsWith('#'))
+    .join('\n')
+    .replace(/\\\n/g, ' ')
+    .split('\n');
+const production = productionOf(dockerfile);
 const copied = production.filter(line => line.startsWith('COPY ')).flatMap(line => line.trim().split(/\s+/));
 // Every RUN instruction's words, single-spaced and padded, so a name only matches as a whole word.
 const run = ` ${production
@@ -75,17 +77,61 @@ test('every patcher is also wired into postinstall', () => {
   assert.deepEqual(missing, [], `not wired into postinstall: ${missing.join(', ')}`);
 });
 
+/**
+ * Why the amd64 browser could reach the image unverified. Puppeteer's installer checks no hash and the
+ * Chrome for Testing version lists publish none, so the RUN that downloads the archive must compare it
+ * with a pinned sha256 and unpack only that file, after the check, chained with `&&` alone.
+ */
+function chromeArchiveProblems(text) {
+  const run = productionOf(text).find(line => line.includes('/chrome-for-testing-public/'));
+  if (!run) return ['the production stage downloads no Chrome for Testing archive'];
+  const check = /echo "[0-9a-f]{64} {2}(\S+)" \| sha256sum --check --strict -/.exec(run);
+  if (!check) return ['the archive is not checked against a pinned sha256'];
+  const zip = check[1];
+  const [download, checked, unpack] = [`-o ${zip} `, check[0], `unzip -q ${zip} `].map(s => run.indexOf(s));
+  if (download < 0 || unpack < 0 || download > checked || checked > unpack) {
+    return [`${zip} is not downloaded, checked and only then unpacked`];
+  }
+  if (/;|\|\|/.test(run.slice(checked, unpack))) return ['a failed check does not stop the unpack'];
+  // A bump that misses the unpack directory still works, under a directory named for the old build.
+  const versions = new Set(run.match(/\d+\.\d+\.\d+\.\d+/g));
+  return versions.size === 1 ? [] : ['the download URL and the unpack directory name different versions'];
+}
+
+test('the amd64 Chrome for Testing archive is checked against a pinned sha256 before it is unpacked', () => {
+  assert.deepEqual(chromeArchiveProblems(dockerfile), []);
+});
+
+test('a Chrome for Testing archive that could be unpacked unverified is reported', () => {
+  const edit = (pattern, to) => {
+    assert.match(dockerfile, pattern, `the Dockerfile no longer matches ${pattern}: move this anchor`);
+    return dockerfile.replace(pattern, to);
+  };
+  const checkLine = /echo "[0-9a-f]{64} {2}\S+" \| sha256sum --check --strict - && \\\n\s*/;
+  assert.deepEqual(chromeArchiveProblems(edit(checkLine, '')), ['the archive is not checked against a pinned sha256']);
+  assert.deepEqual(chromeArchiveProblems(edit(/(sha256sum --check --strict -) &&/, '$1 ||')), [
+    'a failed check does not stop the unpack',
+  ]);
+  assert.deepEqual(chromeArchiveProblems(edit(/unzip -q (\S+)/, 'unzip -q $1.other')), [
+    '/tmp/chrome-linux64.zip is not downloaded, checked and only then unpacked',
+  ]);
+  assert.deepEqual(
+    chromeArchiveProblems(edit(/-d \/opt\/puppeteer\/chrome\/linux-[\d.]+/, '-d /opt/puppeteer/chrome/linux-1.2.3.4')),
+    ['the download URL and the unpack directory name different versions'],
+  );
+});
+
 test('docs install the same Chrome for Testing build as the image', () => {
-  // The amd64 pin is bumped by hand, and the docs repeat the install command. A bump that misses
-  // them leaves a copy-paste recipe for an older, unpatched browser.
-  const pin = /browsers install 'chrome@([\d.]+)'/g;
+  // The amd64 pin is bumped by hand, and the docs repeat the download URL (or the puppeteer install
+  // command). A bump that misses them leaves a copy-paste recipe for an older, unpatched browser.
+  const pin = /(?:chrome-for-testing-public\/|browsers install 'chrome@)([\d.]+)/g;
   const images = [...dockerfile.matchAll(pin)].map(m => m[1]);
-  assert.equal(images.length, 1, 'expected exactly one chrome@<version> install in the Dockerfile');
+  assert.equal(images.length, 1, 'expected exactly one Chrome for Testing download in the Dockerfile');
   const docs = fs
     .readdirSync(path.join(ROOT, 'docs'), { recursive: true })
     .filter(f => f.endsWith('.md'))
     .flatMap(f => [...fs.readFileSync(path.join(ROOT, 'docs', f), 'utf8').matchAll(pin)].map(m => `${f}: ${m[1]}`));
-  assert.ok(docs.length > 0, 'no doc shows the install command; drop this test if that is intended');
+  assert.ok(docs.length > 0, 'no doc shows the download; drop this test if that is intended');
   const stale = docs.filter(d => !d.endsWith(`: ${images[0]}`));
   assert.deepEqual(stale, [], `docs pin a different Chrome than the Dockerfile (${images[0]})`);
 });
