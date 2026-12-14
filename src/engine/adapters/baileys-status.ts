@@ -1,7 +1,7 @@
 import type { AnyMessageContent, WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { MediaInput, StatusPostOptions, StatusResult } from '../interfaces/whatsapp-engine.interface';
 import { BadRequestException } from '@nestjs/common';
-import { mapSendRefusal, resolveMediaBuffer } from './baileys-messaging';
+import { assertReadableImage, mapSendRefusal, resolveMediaBuffer } from './baileys-messaging';
 import { describeAudio } from './baileys-audio-probe';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
@@ -85,6 +85,7 @@ export class BaileysStatus {
     // The kind's default labels a URL whose host serves a generic type, rather than octet-stream.
     const fallbackType = kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : 'audio/ogg; codecs=opus';
     const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl(), fallbackType);
+    if (kind === 'image') await assertReadableImage(data);
     // A voice status carries no caption: WhatsApp has nowhere to render one on a status voice note,
     // and `ptt` is what makes it a voice note rather than an audio file. Baileys reads that same flag
     // to decide a status may take a background colour, so the colour `postStatus` already forwards
