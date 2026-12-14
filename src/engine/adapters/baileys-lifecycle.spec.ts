@@ -83,6 +83,75 @@ describe('BaileysLifecycle unlink cleanup', () => {
   });
 });
 
+describe('BaileysLifecycle teardown fencing', () => {
+  const noCallback = (): undefined => undefined;
+  function makeHost(): BaileysLifecycleHost & { fenceStoredWrites: jest.Mock } {
+    return {
+      authPath: '/nonexistent/openwa-lifecycle-spec/session-sess-1',
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+      config: { sessionId: 'sess-1', dbSessionId: 'db-1', messageStore: { clearSession: jest.fn() } },
+      liveCalls: new Map(),
+      fenceStoredWrites: jest.fn(),
+      getOnStateChanged: noCallback,
+      getOnDisconnected: noCallback,
+      getOnError: noCallback,
+      getOnReady: noCallback,
+      getOnReconnecting: noCallback,
+      getOnCredentialTeardownStarted: noCallback,
+      extractPhone: () => '628999',
+      hydrateNames: jest.fn().mockResolvedValue(undefined),
+      addLidMappings: jest.fn(),
+    } as unknown as BaileysLifecycleHost & { fenceStoredWrites: jest.Mock };
+  }
+
+  // A logout WhatsApp never acknowledged still stops the socket locally, so a message still being processed must
+  // not write to the stores after it either.
+  it('fences stored writes on a logout that failed', async () => {
+    const host = makeHost();
+    const engine = new BaileysLifecycle(host);
+    engine.sock = {
+      user: { id: '628999:1@s.whatsapp.net' },
+      query: jest.fn().mockRejectedValue(new Error('iq timeout')),
+      generateMessageTag: () => 'tag-1',
+      end: jest.fn(),
+    } as unknown as BaileysLifecycle['sock'];
+
+    await expect(engine.logout()).rejects.toThrow('iq timeout');
+
+    expect(host.fenceStoredWrites).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a duplicate close emitted while a reconnect is already connecting and clears any pending timer on open', () => {
+    const lifecycle = new BaileysLifecycle(makeHost());
+    const sock = {
+      user: { id: '628999:1@s.whatsapp.net' },
+      authState: { creds: { me: { name: 'Bot' } } },
+      fetchAccountReachoutTimelock: jest.fn().mockResolvedValue(undefined),
+      end: jest.fn(),
+      ev: { removeAllListeners: jest.fn() },
+    } as unknown as BaileysLifecycle['sock'];
+    lifecycle.sock = sock;
+    const priv = lifecycle as unknown as {
+      connecting: boolean;
+      reconnectTimer?: ReturnType<typeof setTimeout>;
+      handleConnectionUpdate(update: { connection?: string; lastDisconnect?: { error?: unknown } }, s?: unknown): void;
+    };
+
+    // A duplicate close arriving while connectInner() awaits the auth state or version must not arm a timer.
+    priv.connecting = true;
+    priv.handleConnectionUpdate({ connection: 'close', lastDisconnect: { error: new Error('drop') } }, sock);
+    expect(priv.reconnectTimer).toBeUndefined();
+
+    // A reconnect timer left over from before the open is cleared by it.
+    priv.connecting = false;
+    const staleTimer = setTimeout(() => undefined, 60_000);
+    staleTimer.unref();
+    priv.reconnectTimer = staleTimer;
+    priv.handleConnectionUpdate({ connection: 'open' }, sock);
+    expect(priv.reconnectTimer).toBeUndefined();
+  });
+});
+
 describe('BaileysLifecycle QR refresh', () => {
   // Exercise the promise overload used by the adapter, rather than qrcode's
   // callback overload (whose return type is void).

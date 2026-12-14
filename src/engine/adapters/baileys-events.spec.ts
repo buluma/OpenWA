@@ -1089,6 +1089,26 @@ describe('BaileysEvents.handleMessagesUpsert acks merged into the upsert', () =>
     expect(order).toEqual(['created', 'ack OUT1 delivered']);
   });
 
+  it('drops the held ack of a message whose processing ends after an unlink fenced the store', async () => {
+    let release!: () => void;
+    const held = new Promise<undefined>(resolve => (release = () => resolve(undefined)));
+    const onMessageAck = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({
+        getStoredMessage: () => held as unknown as ReturnType<BaileysEventsHost['getStoredMessage']>,
+        getOnMessageAck: () => onMessageAck,
+      }),
+    );
+
+    events.handleMessagesUpsert(upsert(3));
+    await settle();
+    events.fenceStoredWrites();
+    release();
+    await settle();
+
+    expect(onMessageAck).not.toHaveBeenCalled();
+  });
+
   it('still reports the ack of a replayed message that is processed no further', async () => {
     const onMessageAck = jest.fn();
     const onMessageCreate = jest.fn();
