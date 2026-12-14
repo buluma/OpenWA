@@ -3,6 +3,7 @@ import { BaileysMessaging, type BaileysMessagingHost } from './baileys-messaging
 import { BaileysLifecycle, type BaileysLifecycleHost } from './baileys-lifecycle';
 import { BadRequestException } from '@nestjs/common';
 import { EngineNotSentError } from '../../common/errors/engine-not-sent.error';
+import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 
 type FakeSock = {
   onWhatsApp: jest.Mock;
@@ -167,6 +168,20 @@ describe('BaileysMessaging onWhatsApp send cache', () => {
 
     expect(sock.onWhatsApp).toHaveBeenCalledTimes(3);
     expect(sock.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  // A rate limit on the recipient lookup is WhatsApp refusing this account's traffic: it stays a throttle, which the
+  // send breaker counts, rather than becoming a plain not-sent failure, which it does not.
+  it('keeps a WhatsApp 429 on the recipient lookup a throttle, with nothing sent', async () => {
+    const sock = makeFakeSock();
+    sock.onWhatsApp.mockRejectedValueOnce(
+      // Baileys raises a refused query as a Boom whose data is WhatsApp's code.
+      Object.assign(new Error('rate-overlimit'), { isBoom: true, data: 429 }),
+    );
+    const messaging = new BaileysMessaging(makeHost(() => sock));
+
+    await expect(messaging.sendTextMessage('628111222333@c.us', 'hi')).rejects.toBeInstanceOf(EngineThrottledError);
+    expect(sock.sendMessage).not.toHaveBeenCalled();
   });
 
   it('answers 400 when exists is false and does not cache the negative result', async () => {

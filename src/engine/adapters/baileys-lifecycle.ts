@@ -15,7 +15,7 @@ import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error'
 import { createProxyDispatcher, hasUnauthenticatableSocks4Credentials } from '../../common/security/proxy-dispatcher';
 import { type createLogger } from '../../common/services/logger.service';
 import { BaileysAdapterConfig } from '../types/baileys.types';
-import { useAtomicMultiFileAuthState } from './baileys-auth-store';
+import { drainAuthFolder, useAtomicMultiFileAuthState } from './baileys-auth-store';
 import { createBaileysLogger } from './baileys-logger';
 import { GroupMetadataCache, groupMetadataCacheTtlMs } from './baileys-group-metadata-cache';
 import { BaileysVersionResolver } from './baileys-version-resolver';
@@ -310,6 +310,10 @@ export class BaileysLifecycle {
   }
   private readonly versionResolver: BaileysVersionResolver;
   private connecting = false;
+  /** Active auth-state instances opened by this lifecycle, fenced and drained before wiping authPath. */
+  private readonly authClosers = new Set<() => Promise<void>>();
+  /** In-flight drain promises from auth states already fenced ahead of clearAuthState(). */
+  private readonly authDrains = new Set<Promise<void>>();
   private reconnectAttempts = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   /** The current socket's BAILEYS_WS_CONNECTING_DEADLINE_MS backstop. */
@@ -440,11 +444,15 @@ export class BaileysLifecycle {
       }
     }
     const b = await this.loadLib();
-    const { state, saveCreds } = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+    const auth = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+    const { state, saveCreds } = auth;
+    const closeAuth = typeof auth.close === 'function' ? auth.close : undefined;
+    if (closeAuth) this.authClosers.add(closeAuth);
     // A teardown during those loads already closed the dispatcher: the lookup would build a new one
     // that nothing closes and send the stopped session's requests through its proxy. One during the
     // lookup aborts it, and the latch check below bails.
     if (this.intentionalClose) {
+      this.fenceAuthState(closeAuth);
       return;
     }
     // A new engine starts with no chats (see BaileysSessionStore). The first connect lists the stored ones
@@ -457,6 +465,7 @@ export class BaileysLifecycle {
       if (me) {
         await this.seedStoredPreviews(userPart(me));
         if (this.intentionalClose) {
+          this.fenceAuthState(closeAuth);
           return;
         }
       }
@@ -484,6 +493,7 @@ export class BaileysLifecycle {
     // C2: resurrect-after-stop guard — if disconnect/logout/destroy ran during the awaits above,
     // bail now so we don't create a live socket for a session that was intentionally stopped.
     if (this.intentionalClose) {
+      this.fenceAuthState(closeAuth);
       return;
     }
 
@@ -500,6 +510,10 @@ export class BaileysLifecycle {
         void previous.end(undefined);
       } catch {
         // end() may already have run from Baileys' own close handler — a safe no-op.
+      }
+      // The previous socket's auth state writes nothing more: only this connect's instance stays open.
+      for (const priorClose of [...this.authClosers]) {
+        if (priorClose !== closeAuth) this.fenceAuthState(priorClose);
       }
     }
 
@@ -1150,6 +1164,7 @@ export class BaileysLifecycle {
       // handles, and drop to DISCONNECTED before the awaited cleanup so no send/path observes a
       // half-torn-down socket.
       this.localSocketShutdown(sourceSock);
+      this.fenceAuthStates();
       // A refused link's account wrote nothing to the session's stores (see above): they stay, as what the session
       // kept for its bound account does.
       if (!options.refusedLink) await this.clearStoredAccountState();
@@ -1231,6 +1246,7 @@ export class BaileysLifecycle {
     this.host.fenceStoredWrites();
     void dead?.end(undefined);
     this.closeFetchDispatcher();
+    this.fenceAuthStates();
 
     const cleanup = (async (): Promise<void> => {
       try {
@@ -1313,6 +1329,33 @@ export class BaileysLifecycle {
     await chatStateStore?.clearSession(sessionId).catch(warn('chat states'));
   }
 
+  /** Synchronously fence one auth-state instance and track its drain promise until settled. */
+  private fenceAuthState(close: (() => Promise<void>) | undefined): void {
+    if (!close) return;
+    this.authClosers.delete(close);
+    const drain = close().catch(() => undefined);
+    this.authDrains.add(drain);
+    void drain.finally(() => this.authDrains.delete(drain));
+  }
+
+  /** Synchronously fence every active auth-state instance so no queued or future write touches authPath. */
+  private fenceAuthStates(): void {
+    for (const close of [...this.authClosers]) {
+      this.fenceAuthState(close);
+    }
+  }
+
+  /** Fence all active auth-state instances and wait for every in-flight write under authPath to finish. */
+  private async drainAuthStates(): Promise<void> {
+    this.fenceAuthStates();
+    if (this.authDrains.size > 0) {
+      await Promise.allSettled([...this.authDrains]);
+    }
+    if (typeof drainAuthFolder === 'function') {
+      await drainAuthFolder(this.host.authPath);
+    }
+  }
+
   /**
    * Delete this session's on-disk multi-file auth state (`authDir/sessionId`). Required after a terminal
    * logout: Baileys would otherwise reload the now-invalid creds on the next connect() and retry them
@@ -1322,8 +1365,9 @@ export class BaileysLifecycle {
    * is incomplete), not be swallowed.
    */
   private async clearAuthState(): Promise<void> {
+    await this.drainAuthStates();
     try {
-      await fs.promises.rm(this.host.authPath, { recursive: true, force: true });
+      await fs.promises.rm(this.host.authPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
       this.host.logger.log('Cleared Baileys auth state', { authPath: this.host.authPath });
     } catch (err) {
       this.host.logger.warn('Failed to clear Baileys auth state', {
