@@ -5,6 +5,7 @@ import type { LidMappingStore } from '../identity/lid-mapping-store.service';
 import { mergeTwinStates, type ChatStateStore, type ChatStateValue } from './baileys-chat-state-store.service';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
 import { baileysChatJid, baileysMessageText } from './baileys-message-mapper';
+import { toUnixSeconds, type BaileysTimestamp } from './baileys-history';
 import type { StoredChatPreview } from './baileys-stored-chat-previews.service';
 
 interface LastMessage {
@@ -1814,10 +1815,7 @@ export class BaileysSessionStore {
     );
   }
 
-  private toUnixSeconds(ts: number | { toNumber(): number } | null | undefined): number {
-    if (ts == null) {
-      return 0;
-    }
-    return typeof ts === 'number' ? ts : ts.toNumber();
+  private toUnixSeconds(ts: BaileysTimestamp): number {
+    return toUnixSeconds(ts, 0);
   }
 }
