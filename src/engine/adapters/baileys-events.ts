@@ -1035,6 +1035,8 @@ export class BaileysEvents {
         this.host.recordMessageEdit(chatJid, storedId, editedBody);
       }
     } catch (err) {
+      // A teardown closes the inbound limiter, so a yieldSlot still waiting rejects; that is no failure to report.
+      if (opts.generation !== this.storeGeneration) return;
       this.host.logger.error(
         `Unhandled error processing inbound message (id=${msg.key?.id ?? 'unknown'}); dropping`,
         err instanceof Error ? err.message : String(err),

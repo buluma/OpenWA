@@ -1175,6 +1175,31 @@ describe('BaileysAdapter lifecycle & status', () => {
     expect(fakeSock.requestPairingCode).not.toHaveBeenCalled();
   });
 
+  // Baileys 7.2.0 sets creds.me while companion_hello is in flight and clears it when the request fails. A QR
+  // timer firing in that window stops (the pairing patch stops it once creds.me is set) and is never re-armed,
+  // so the QR on screen goes dead: the registration socket is ended and a fresh one rotates QRs again.
+  it('requestPairingCode that WhatsApp refuses ends the registration socket so a fresh QR follows', async () => {
+    const adapter = await initializeAtQrReady();
+    fakeSock.requestPairingCode.mockRejectedValueOnce(new Error('rate-overlimit'));
+
+    await expect(adapter.requestPairingCode('628999')).rejects.toThrow('rate-overlimit');
+
+    expect(fakeSock.end).toHaveBeenCalledTimes(1);
+    expect(fakeSock.end).toHaveBeenCalledWith(expect.objectContaining({ message: 'Pairing code request failed' }));
+  });
+
+  it('requestPairingCode that fails because the socket closed leaves the close to the library', async () => {
+    const adapter = await initializeAtQrReady();
+    fakeSock.requestPairingCode.mockImplementationOnce(() => {
+      fakeSock.ws.isOpen = false;
+      return Promise.reject(new Error('Connection Closed'));
+    });
+
+    await expect(adapter.requestPairingCode('628999')).rejects.toThrow('Connection Closed');
+
+    expect(fakeSock.end).not.toHaveBeenCalled();
+  });
+
   // The cached QR belongs to the socket that produced it: once the socket closes nothing can accept that
   // scan, so GET /qr must answer its documented 400 rather than 200 with a code that can never link.
   it.each([
@@ -1714,6 +1739,30 @@ describe('BaileysAdapter reconnect policy — unlimited backoff (I4 hardening)',
     expect(onReconnecting.mock.calls).toEqual(delays.map((delay, cycle) => [cycle + 1, delay]));
   });
 
+  it('a registration socket ended after a refused pairing-code request ends the streak like an expired QR', async () => {
+    const onReconnecting = jest.fn();
+    await initWithRealTimers({ onReconnecting });
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+
+    await showQr('QR-1');
+    fireClose(503);
+    await jest.advanceTimersByTimeAsync(1_000);
+    await showQr('QR-2');
+    fakeSock.fire('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: new Error('Pairing code request failed') },
+    });
+    await jest.advanceTimersByTimeAsync(1_000);
+    await showQr('QR-3');
+    fireClose(503);
+
+    expect(onReconnecting.mock.calls).toEqual([
+      [1, 1_000],
+      [1, 1_000],
+    ]);
+  });
+
   it('a scan ends the streak: the restart WhatsApp asks for after it is attempt 1 again', async () => {
     const onReconnecting = jest.fn();
     await initWithRealTimers({ onReconnecting });
@@ -1752,6 +1801,86 @@ describe('BaileysAdapter reconnect policy — unlimited backoff (I4 hardening)',
       [4, 8_000],
       [5, 16_000],
     ]);
+  });
+
+  // Baileys end() emits the close and then destroys its event buffer without flushing it, so messages held
+  // during the post-connect catch-up (already receipted to WhatsApp) were lost on a drop.
+  describe('events the library still buffers at a close', () => {
+    const buffered = {
+      type: 'append',
+      messages: [
+        {
+          key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'OFFLINE-1' },
+          message: { conversation: 'sent while offline' },
+          messageTimestamp: 1700000002,
+        },
+      ],
+    };
+    const holdEvents = (flush: () => void): jest.Mock => {
+      fakeSock.ev.isBuffering.mockReturnValue(true);
+      const flushMock = jest.fn(() => {
+        fakeSock.ev.isBuffering.mockReturnValue(false);
+        flush();
+        return true;
+      });
+      Object.assign(fakeSock.ev, { flush: flushMock });
+      return flushMock;
+    };
+
+    afterEach(() => {
+      fakeSock.ev.isBuffering.mockReturnValue(false);
+      delete (fakeSock.ev as { flush?: unknown }).flush;
+    });
+
+    it('are released on a transient close, while the session is still READY', async () => {
+      const onMessage = jest.fn();
+      const adapter = await initWithRealTimers({ onMessage });
+      fakeSock.fire('connection.update', { connection: 'open' });
+      const statusAtFlush: EngineStatus[] = [];
+      const flush = holdEvents(() => {
+        statusAtFlush.push(adapter.getStatus());
+        fakeSock.fire('messages.upsert', buffered);
+      });
+
+      fireClose(428);
+      await new Promise(r => setImmediate(r));
+
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(statusAtFlush).toEqual([EngineStatus.READY]);
+      expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ id: 'OFFLINE-1' }));
+      expect(adapter.getStatus()).toBe(EngineStatus.INITIALIZING);
+    });
+
+    it.each([401, 440, 403])('are not released on a terminal %i close', async statusCode => {
+      const onMessage = jest.fn();
+      await initWithRealTimers({ onMessage });
+      fakeSock.fire('connection.update', { connection: 'open' });
+      const flush = holdEvents(() => fakeSock.fire('messages.upsert', buffered));
+
+      fireClose(statusCode);
+      await new Promise(r => setImmediate(r));
+
+      expect(flush).not.toHaveBeenCalled();
+      expect(onMessage).not.toHaveBeenCalled();
+    });
+
+    it('a flush that throws still leaves the session reconnecting', async () => {
+      const adapter = await initWithRealTimers();
+      fakeSock.fire('connection.update', { connection: 'open' });
+      baileys().default.mockClear();
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      jest.spyOn(Math, 'random').mockReturnValue(0);
+      const flush = holdEvents(() => {
+        throw new Error('flush exploded');
+      });
+
+      fireClose(503);
+
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(adapter.getStatus()).toBe(EngineStatus.INITIALIZING);
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(baileys().default).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

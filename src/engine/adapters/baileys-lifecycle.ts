@@ -65,6 +65,9 @@ const BAILEYS_LOGOUT_ACK_TIMEOUT_MS = 8_000;
  */
 const BAILEYS_WS_CONNECTING_DEADLINE_MS = 60_000;
 
+/** The close this lifecycle raises when a pairing code request fails while a QR waits, so QR rotation resumes. */
+const PAIRING_CODE_REQUEST_FAILED = 'Pairing code request failed';
+
 /**
  * ws's error for a WebSocket upgrade answered with an HTTP status instead of 101. Baileys closes with that status
  * as the code of a Boom whose `data` is this error, while a verdict WhatsApp gives on an open connection (a failure
@@ -899,9 +902,26 @@ export class BaileysLifecycle {
       }
 
       // Every other close (408/411/428/500/503/515/undefined) is transient: reconnect with capped
-      // backoff and NO attempt ceiling — a long network outage must
-      // not kill the session. The counter resets on a scan, when a QR window runs out, and via the
-      // stability window below.
+      // backoff and NO attempt ceiling, because a long network outage must not kill the session.
+      // Baileys end() (used under autoConnect: true) emits connection.update('close') and then calls
+      // ev.destroy() without flushing buffered events, unlike closeConnection(). Release any events
+      // buffered during post-connect catch-up before ev.destroy() discards them and before status leaves READY.
+      const sock = this.sock;
+      if (sock?.ev.isBuffering?.()) {
+        try {
+          sock.ev.flush?.();
+        } catch (error) {
+          this.host.logger.warn('Failed to flush buffered Baileys events on transient close', {
+            sessionId: this.host.config.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (this.intentionalClose || this.sock !== sock) {
+          return;
+        }
+      }
+
+      // The counter resets on a scan, when a QR window runs out, and via the stability window below.
       // Do NOT fire onDisconnected here; this is a transient drop, not a terminal disconnect.
       this.host.logger.log('Baileys connection dropped; reconnecting', {
         sessionId: this.host.config.sessionId,
@@ -913,8 +933,10 @@ export class BaileysLifecycle {
       // Baileys ends an unscanned socket with a 408 once its QR refs run out, the same code as a lost
       // connection, so only its message tells them apart. Every other close while a QR waits (503, 500,
       // 428, a lost connection) is a failure like any other. Should Baileys reword the message, the
-      // expiry counts too, which backs off rather than loops.
-      const qrWindowEnded = (lastDisconnect?.error as Error | undefined)?.message === 'QR refs attempts ended';
+      // expiry counts too, which backs off rather than loops. A registration socket ended after a refused
+      // pairing code request (requestPairingCode) ends the same kind of window.
+      const closeMessage = (lastDisconnect?.error as Error | undefined)?.message;
+      const qrWindowEnded = closeMessage === 'QR refs attempts ended' || closeMessage === PAIRING_CODE_REQUEST_FAILED;
 
       // The socket is dead NOW, but the reconnect attempt only runs after the backoff delay below
       // (up to 60 s + jitter; connectInner's own setStatus(INITIALIZING) fires just before the new
@@ -1441,7 +1463,23 @@ export class BaileysLifecycle {
     if (!this.sock?.ws.isOpen || this.status !== EngineStatus.QR_READY) {
       throw new EngineNotReadyError('Session is not waiting to be linked. Start it and wait for the QR stage.');
     }
-    return this.sock.requestPairingCode(phoneNumber);
+    const sock = this.sock;
+    try {
+      return await sock.requestPairingCode(phoneNumber);
+    } catch (error) {
+      // While companion_hello was in flight, Baileys 7.2.0 set creds.me, which stops the patched QR rotation
+      // timer if it fires before the request rejects. End this registration socket so the reconnect starts a
+      // fresh QR rotation instead of leaving a dead QR on screen.
+      if (this.sock === sock && sock.ws.isOpen && !this.intentionalClose) {
+        this.host.logger.warn('Pairing code request failed; restarting registration socket for fresh QR rotation', {
+          sessionId: this.host.config.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+          action: 'baileys_pairing_code_failed_restart',
+        });
+        void sock.end(new Error(PAIRING_CODE_REQUEST_FAILED));
+      }
+      throw error;
+    }
   }
 
   getPhoneNumber(): string | null {

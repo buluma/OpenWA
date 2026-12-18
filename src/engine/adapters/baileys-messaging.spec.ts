@@ -1,4 +1,4 @@
-import type { WASocket } from '@whiskeysockets/baileys';
+import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
 import { BaileysMessaging, type BaileysMessagingHost } from './baileys-messaging';
 import { BaileysLifecycle, type BaileysLifecycleHost } from './baileys-lifecycle';
 import { BadRequestException } from '@nestjs/common';
@@ -321,5 +321,229 @@ describe('BaileysMessaging onWhatsApp send cache', () => {
 
     await lifecycle.disconnect();
     expect(clearNumberIdCache).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BaileysMessaging.forwardMessage strips messageContextInfo', () => {
+  it('strips top-level messageContextInfo (album association and messageSecret) without mutating the stored message', async () => {
+    const sock = makeFakeSock();
+    const albumPhoto = {
+      key: { id: 'ALBUM-IMG-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+      messageTimestamp: 1_700_000_000,
+      message: {
+        messageContextInfo: {
+          messageSecret: Buffer.alloc(32, 7),
+          messageAssociation: {
+            associationType: 1,
+            parentMessageKey: { id: 'ALBUM-HEADER-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+          },
+        },
+        imageMessage: { caption: 'photo 1', mimetype: 'image/jpeg' },
+      },
+    } as unknown as WAMessage;
+
+    const host: BaileysMessagingHost = {
+      ...makeHost(() => sock),
+      getStoredMessage: () => Promise.resolve(albumPhoto),
+    };
+    const messaging = new BaileysMessaging(host);
+
+    await messaging.forwardMessage('628111@c.us', '628222@c.us', 'ALBUM-IMG-1');
+
+    const [, payload] = sock.sendMessage.mock.calls[0] as [string, { forward: WAMessage }];
+    expect(payload.forward).not.toBe(albumPhoto);
+    expect(payload.forward.message).toEqual({ imageMessage: { caption: 'photo 1', mimetype: 'image/jpeg' } });
+    expect('messageContextInfo' in (payload.forward.message ?? {})).toBe(false);
+    // Stored copy remains intact with its original association and secret.
+    expect(albumPhoto.message?.messageContextInfo?.messageAssociation?.parentMessageKey?.id).toBe('ALBUM-HEADER-1');
+    expect(albumPhoto.message?.messageContextInfo?.messageSecret).toEqual(Buffer.alloc(32, 7));
+  });
+
+  it('strips nested messageContextInfo inside an ephemeralMessage wrapper without mutating the stored message', async () => {
+    const sock = makeFakeSock();
+    const wrappedAlbumPhoto = {
+      key: { id: 'ALBUM-EPH-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+      messageTimestamp: 1_700_000_000,
+      message: {
+        ephemeralMessage: {
+          message: {
+            imageMessage: { caption: 'disappearing album photo', mimetype: 'image/jpeg' },
+            messageContextInfo: {
+              messageSecret: Buffer.alloc(32, 9),
+              messageAssociation: { associationType: 1, parentMessageKey: { id: 'ALBUM-HEADER-2' } },
+            },
+          },
+        },
+        messageContextInfo: { messageSecret: Buffer.alloc(32, 8) },
+      },
+    } as unknown as WAMessage;
+
+    const host: BaileysMessagingHost = {
+      ...makeHost(() => sock),
+      getStoredMessage: () => Promise.resolve(wrappedAlbumPhoto),
+    };
+    const messaging = new BaileysMessaging(host);
+
+    await messaging.forwardMessage('628111@c.us', '628222@c.us', 'ALBUM-EPH-1');
+
+    const [, payload] = sock.sendMessage.mock.calls[0] as [string, { forward: WAMessage }];
+    expect('messageContextInfo' in (payload.forward.message ?? {})).toBe(false);
+    const inner = payload.forward.message?.ephemeralMessage?.message ?? {};
+    expect('messageContextInfo' in inner).toBe(false);
+    expect(inner.imageMessage).toEqual({ caption: 'disappearing album photo', mimetype: 'image/jpeg' });
+    // Original stored object is untouched at both levels.
+    expect(wrappedAlbumPhoto.message?.messageContextInfo).toBeDefined();
+    expect(wrappedAlbumPhoto.message?.ephemeralMessage?.message?.messageContextInfo).toBeDefined();
+  });
+
+  it('strips messageContextInfo inside pollCreationOptionImageMessage and up to 5 wrapper levels deep', async () => {
+    const sock = makeFakeSock();
+    const deepWrapped = {
+      key: { id: 'ALBUM-DEEP-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+      messageTimestamp: 1_700_000_000,
+      message: {
+        ephemeralMessage: {
+          message: {
+            viewOnceMessage: {
+              message: {
+                viewOnceMessageV2: {
+                  message: {
+                    associatedChildMessage: {
+                      message: {
+                        pollCreationOptionImageMessage: {
+                          message: {
+                            imageMessage: { caption: 'deep photo', mimetype: 'image/jpeg' },
+                            messageContextInfo: {
+                              messageSecret: Buffer.alloc(32, 5),
+                              messageAssociation: { associationType: 1, parentMessageKey: { id: 'HEADER-DEEP' } },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    } as unknown as WAMessage;
+
+    const host: BaileysMessagingHost = {
+      ...makeHost(() => sock),
+      getStoredMessage: () => Promise.resolve(deepWrapped),
+    };
+    const messaging = new BaileysMessaging(host);
+
+    await messaging.forwardMessage('628111@c.us', '628222@c.us', 'ALBUM-DEEP-1');
+
+    const [, payload] = sock.sendMessage.mock.calls[0] as [string, { forward: WAMessage }];
+    const leaf =
+      payload.forward.message?.ephemeralMessage?.message?.viewOnceMessage?.message?.viewOnceMessageV2?.message
+        ?.associatedChildMessage?.message?.pollCreationOptionImageMessage?.message ?? {};
+    expect('messageContextInfo' in leaf).toBe(false);
+    expect(leaf.imageMessage).toEqual({ caption: 'deep photo', mimetype: 'image/jpeg' });
+    // Stored copy remains intact.
+    const origLeaf =
+      deepWrapped.message?.ephemeralMessage?.message?.viewOnceMessage?.message?.viewOnceMessageV2?.message
+        ?.associatedChildMessage?.message?.pollCreationOptionImageMessage?.message;
+    expect(origLeaf?.messageContextInfo).toBeDefined();
+  });
+
+  it('strips senderKeyDistributionMessage and other protocol noise keys for conversation and non-conversation messages without mutating stored copies', async () => {
+    const sock = makeFakeSock();
+    const senderKeyDist = {
+      groupId: '120363000111@g.us',
+      axolotlSenderKeyDistributionMessage: Buffer.from([1, 2, 3, 4]),
+    };
+    const fastRatchetDist = {
+      groupId: '120363000111@g.us',
+      axolotlSenderKeyDistributionMessage: Buffer.from([5, 6, 7, 8]),
+    };
+    const conversationMsg = {
+      key: { id: 'GRP-CONV-1', remoteJid: '120363000111@g.us', fromMe: false, participant: '628333@s.whatsapp.net' },
+      messageTimestamp: 1_700_000_000,
+      message: {
+        senderKeyDistributionMessage: senderKeyDist,
+        fastRatchetKeySenderKeyDistributionMessage: fastRatchetDist,
+        messageHistoryNotice: { code: 1 },
+        messageHistoryBundle: { mimetype: 'application/octet-stream' },
+        messageContextInfo: { messageSecret: Buffer.alloc(32, 3) },
+        conversation: 'hello group',
+      },
+    } as unknown as WAMessage;
+    const extendedTextMsg = {
+      key: { id: 'GRP-EXT-1', remoteJid: '120363000111@g.us', fromMe: false, participant: '628333@s.whatsapp.net' },
+      messageTimestamp: 1_700_000_001,
+      message: {
+        senderKeyDistributionMessage: senderKeyDist,
+        extendedTextMessage: { text: 'hello with link' },
+      },
+    } as unknown as WAMessage;
+    const wrappedImageMsg = {
+      key: { id: 'GRP-IMG-1', remoteJid: '120363000111@g.us', fromMe: false, participant: '628333@s.whatsapp.net' },
+      messageTimestamp: 1_700_000_002,
+      message: {
+        senderKeyDistributionMessage: senderKeyDist,
+        ephemeralMessage: {
+          message: {
+            senderKeyDistributionMessage: senderKeyDist,
+            fastRatchetKeySenderKeyDistributionMessage: fastRatchetDist,
+            messageHistoryNotice: { code: 2 },
+            messageHistoryBundle: { mimetype: 'application/octet-stream' },
+            messageContextInfo: { messageSecret: Buffer.alloc(32, 4) },
+            imageMessage: { caption: 'group photo', mimetype: 'image/jpeg' },
+          },
+        },
+      },
+    } as unknown as WAMessage;
+
+    const storedById = new Map<string, WAMessage>([
+      ['GRP-CONV-1', conversationMsg],
+      ['GRP-EXT-1', extendedTextMsg],
+      ['GRP-IMG-1', wrappedImageMsg],
+    ]);
+    const host: BaileysMessagingHost = {
+      ...makeHost(() => sock),
+      getStoredMessage: id => Promise.resolve(storedById.get(id) ?? null),
+    };
+    const messaging = new BaileysMessaging(host);
+
+    await messaging.forwardMessage('120363000111@g.us', '628222@c.us', 'GRP-CONV-1');
+    await messaging.forwardMessage('120363000111@g.us', '628222@c.us', 'GRP-EXT-1');
+    await messaging.forwardMessage('120363000111@g.us', '628222@c.us', 'GRP-IMG-1');
+
+    const [, convPayload] = sock.sendMessage.mock.calls[0] as [string, { forward: WAMessage }];
+    expect(convPayload.forward).not.toBe(conversationMsg);
+    expect(convPayload.forward.message).toEqual({ conversation: 'hello group' });
+    expect(Object.keys(convPayload.forward.message ?? {})).toEqual(['conversation']);
+
+    const [, extPayload] = sock.sendMessage.mock.calls[1] as [string, { forward: WAMessage }];
+    expect(extPayload.forward).not.toBe(extendedTextMsg);
+    expect(extPayload.forward.message).toEqual({ extendedTextMessage: { text: 'hello with link' } });
+    expect(Object.keys(extPayload.forward.message ?? {})).toEqual(['extendedTextMessage']);
+
+    const [, imgPayload] = sock.sendMessage.mock.calls[2] as [string, { forward: WAMessage }];
+    expect(imgPayload.forward).not.toBe(wrappedImageMsg);
+    expect(imgPayload.forward.message).toEqual({
+      ephemeralMessage: {
+        message: {
+          imageMessage: { caption: 'group photo', mimetype: 'image/jpeg' },
+        },
+      },
+    });
+    expect(Object.keys(imgPayload.forward.message ?? {})).toEqual(['ephemeralMessage']);
+    expect(Object.keys(imgPayload.forward.message?.ephemeralMessage?.message ?? {})).toEqual(['imageMessage']);
+
+    // Stored originals keep all protocol keys untouched.
+    expect(conversationMsg.message?.senderKeyDistributionMessage).toBe(senderKeyDist);
+    expect(conversationMsg.message?.fastRatchetKeySenderKeyDistributionMessage).toBe(fastRatchetDist);
+    expect(conversationMsg.message?.messageHistoryNotice).toBeDefined();
+    expect(conversationMsg.message?.messageHistoryBundle).toBeDefined();
+    expect(conversationMsg.message?.messageContextInfo).toBeDefined();
+    expect(extendedTextMsg.message?.senderKeyDistributionMessage).toBe(senderKeyDist);
+    expect(wrappedImageMsg.message?.senderKeyDistributionMessage).toBe(senderKeyDist);
+    expect(wrappedImageMsg.message?.ephemeralMessage?.message?.senderKeyDistributionMessage).toBe(senderKeyDist);
   });
 });
