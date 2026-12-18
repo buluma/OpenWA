@@ -1753,6 +1753,86 @@ describe('BaileysAdapter reconnect policy — unlimited backoff (I4 hardening)',
       [5, 16_000],
     ]);
   });
+
+  // Baileys end() emits the close and then destroys its event buffer without flushing it, so messages held
+  // during the post-connect catch-up (already receipted to WhatsApp) were lost on a drop.
+  describe('events the library still buffers at a close', () => {
+    const buffered = {
+      type: 'append',
+      messages: [
+        {
+          key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'OFFLINE-1' },
+          message: { conversation: 'sent while offline' },
+          messageTimestamp: 1700000002,
+        },
+      ],
+    };
+    const holdEvents = (flush: () => void): jest.Mock => {
+      fakeSock.ev.isBuffering.mockReturnValue(true);
+      const flushMock = jest.fn(() => {
+        fakeSock.ev.isBuffering.mockReturnValue(false);
+        flush();
+        return true;
+      });
+      Object.assign(fakeSock.ev, { flush: flushMock });
+      return flushMock;
+    };
+
+    afterEach(() => {
+      fakeSock.ev.isBuffering.mockReturnValue(false);
+      delete (fakeSock.ev as { flush?: unknown }).flush;
+    });
+
+    it('are released on a transient close, while the session is still READY', async () => {
+      const onMessage = jest.fn();
+      const adapter = await initWithRealTimers({ onMessage });
+      fakeSock.fire('connection.update', { connection: 'open' });
+      const statusAtFlush: EngineStatus[] = [];
+      const flush = holdEvents(() => {
+        statusAtFlush.push(adapter.getStatus());
+        fakeSock.fire('messages.upsert', buffered);
+      });
+
+      fireClose(428);
+      await new Promise(r => setImmediate(r));
+
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(statusAtFlush).toEqual([EngineStatus.READY]);
+      expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ id: 'OFFLINE-1' }));
+      expect(adapter.getStatus()).toBe(EngineStatus.INITIALIZING);
+    });
+
+    it.each([401, 440, 403])('are not released on a terminal %i close', async statusCode => {
+      const onMessage = jest.fn();
+      await initWithRealTimers({ onMessage });
+      fakeSock.fire('connection.update', { connection: 'open' });
+      const flush = holdEvents(() => fakeSock.fire('messages.upsert', buffered));
+
+      fireClose(statusCode);
+      await new Promise(r => setImmediate(r));
+
+      expect(flush).not.toHaveBeenCalled();
+      expect(onMessage).not.toHaveBeenCalled();
+    });
+
+    it('a flush that throws still leaves the session reconnecting', async () => {
+      const adapter = await initWithRealTimers();
+      fakeSock.fire('connection.update', { connection: 'open' });
+      baileys().default.mockClear();
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      jest.spyOn(Math, 'random').mockReturnValue(0);
+      const flush = holdEvents(() => {
+        throw new Error('flush exploded');
+      });
+
+      fireClose(503);
+
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(adapter.getStatus()).toBe(EngineStatus.INITIALIZING);
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(baileys().default).toHaveBeenCalledTimes(1);
+    });
+  });
 });
 
 describe('BaileysAdapter probeLiveness', () => {
