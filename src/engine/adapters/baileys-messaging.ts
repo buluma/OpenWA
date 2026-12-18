@@ -27,6 +27,7 @@ import { refusedStatusCode, toEngineParticipants } from './baileys-groups';
 import { findSelfParticipant } from './baileys-group-mapper';
 import { buildVCard } from './vcard';
 import {
+  PROTOCOL_NOISE_KEYS,
   baileysChatJid,
   isBaileysCatalogShare,
   mapBaileysMessageType,
@@ -365,19 +366,26 @@ const FORWARD_MESSAGE_WRAPPERS = [
 ] as const;
 
 /**
- * Strip `messageContextInfo` (which holds album `messageAssociation` and original `messageSecret`)
- * from a copy of `message` at top level and inside standard protobuf wrappers, without mutating the
- * stored original. Returns `message` unchanged when no `messageContextInfo` is present.
+ * Strip non-content protocol keys (`PROTOCOL_NOISE_KEYS`: `messageContextInfo`, sender-key
+ * distributions, and history-sync notices) from a copy of `message` at top level and inside
+ * standard protobuf wrappers, without mutating the stored original. Returns `message` unchanged
+ * when none are present.
  */
-function stripMessageContextInfo(message: WAMessage['message'], depth = 0): WAMessage['message'] {
+function stripForwardProtocolKeys(message: WAMessage['message'], depth = 0): WAMessage['message'] {
   if (!message || typeof message !== 'object' || depth > 5) return message;
   const record = message as Record<string, unknown>;
-  let changed = 'messageContextInfo' in record;
+  let changed = false;
+  for (const key of PROTOCOL_NOISE_KEYS) {
+    if (Object.hasOwn(record, key)) {
+      changed = true;
+      break;
+    }
+  }
   let copy: Record<string, unknown> | undefined;
   for (const wrapper of FORWARD_MESSAGE_WRAPPERS) {
     const wrapped = record[wrapper] as { message?: WAMessage['message'] } | null | undefined;
     if (wrapped && typeof wrapped === 'object' && wrapped.message) {
-      const cleaned = stripMessageContextInfo(wrapped.message, depth + 1);
+      const cleaned = stripForwardProtocolKeys(wrapped.message, depth + 1);
       if (cleaned !== wrapped.message) {
         changed = true;
         copy ??= { ...record };
@@ -387,8 +395,10 @@ function stripMessageContextInfo(message: WAMessage['message'], depth = 0): WAMe
   }
   if (!changed) return message;
   const out = copy ?? { ...record };
-  delete out.messageContextInfo;
-  return out as WAMessage['message'];
+  for (const key of PROTOCOL_NOISE_KEYS) {
+    delete out[key];
+  }
+  return out;
 }
 
 export class BaileysMessaging {
@@ -858,7 +868,7 @@ export class BaileysMessaging {
     // while whatsapp-web.js answered 404 for the same request (it fetches from the named chat and
     // fails when the id is not in it). Same check the star and react paths already apply.
     await this.assertStoredInChat(stored, fromChatId, messageId, socket);
-    const cleanedMessage = stripMessageContextInfo(stored.message);
+    const cleanedMessage = stripForwardProtocolKeys(stored.message);
     const forward = cleanedMessage === stored.message ? stored : { ...stored, message: cleanedMessage };
     return this.sendContent(toChatId, { forward }, undefined, socket);
   }
