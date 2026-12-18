@@ -37,7 +37,6 @@ const EXPECTED_PATCHER_ORDER = [
   'patch-baileys-newsletter-create.js',
   'patch-baileys-pairing.js',
   'patch-baileys-status-ack.js',
-  'patch-baileys-ciphertext-retry.js',
   'patch-baileys-event-buffer.js',
   'patch-wwebjs-puppeteer.js',
 ];
