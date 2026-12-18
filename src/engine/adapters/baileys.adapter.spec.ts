@@ -1175,6 +1175,31 @@ describe('BaileysAdapter lifecycle & status', () => {
     expect(fakeSock.requestPairingCode).not.toHaveBeenCalled();
   });
 
+  // Baileys 7.2.0 sets creds.me while companion_hello is in flight and clears it when the request fails. A QR
+  // timer firing in that window stops (the pairing patch stops it once creds.me is set) and is never re-armed,
+  // so the QR on screen goes dead: the registration socket is ended and a fresh one rotates QRs again.
+  it('requestPairingCode that WhatsApp refuses ends the registration socket so a fresh QR follows', async () => {
+    const adapter = await initializeAtQrReady();
+    fakeSock.requestPairingCode.mockRejectedValueOnce(new Error('rate-overlimit'));
+
+    await expect(adapter.requestPairingCode('628999')).rejects.toThrow('rate-overlimit');
+
+    expect(fakeSock.end).toHaveBeenCalledTimes(1);
+    expect(fakeSock.end).toHaveBeenCalledWith(expect.objectContaining({ message: 'Pairing code request failed' }));
+  });
+
+  it('requestPairingCode that fails because the socket closed leaves the close to the library', async () => {
+    const adapter = await initializeAtQrReady();
+    fakeSock.requestPairingCode.mockImplementationOnce(() => {
+      fakeSock.ws.isOpen = false;
+      return Promise.reject(new Error('Connection Closed'));
+    });
+
+    await expect(adapter.requestPairingCode('628999')).rejects.toThrow('Connection Closed');
+
+    expect(fakeSock.end).not.toHaveBeenCalled();
+  });
+
   // The cached QR belongs to the socket that produced it: once the socket closes nothing can accept that
   // scan, so GET /qr must answer its documented 400 rather than 200 with a code that can never link.
   it.each([
@@ -1712,6 +1737,30 @@ describe('BaileysAdapter reconnect policy — unlimited backoff (I4 hardening)',
 
     // Attempt 5 is the one the session layer turns into the reconnect-loop alert.
     expect(onReconnecting.mock.calls).toEqual(delays.map((delay, cycle) => [cycle + 1, delay]));
+  });
+
+  it('a registration socket ended after a refused pairing-code request ends the streak like an expired QR', async () => {
+    const onReconnecting = jest.fn();
+    await initWithRealTimers({ onReconnecting });
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+
+    await showQr('QR-1');
+    fireClose(503);
+    await jest.advanceTimersByTimeAsync(1_000);
+    await showQr('QR-2');
+    fakeSock.fire('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: new Error('Pairing code request failed') },
+    });
+    await jest.advanceTimersByTimeAsync(1_000);
+    await showQr('QR-3');
+    fireClose(503);
+
+    expect(onReconnecting.mock.calls).toEqual([
+      [1, 1_000],
+      [1, 1_000],
+    ]);
   });
 
   it('a scan ends the streak: the restart WhatsApp asks for after it is attempt 1 again', async () => {
