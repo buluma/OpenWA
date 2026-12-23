@@ -4617,13 +4617,27 @@ describe('BaileysAdapter inbound fan-out', () => {
     it.each<[string, Record<string, unknown>]>([
       ['a call log', { callLogMesssage: { isVideo: false, callOutcome: 1, durationSecs: 12 } }],
       ['a bare messageContextInfo', { messageContextInfo: { messageSecret: 'cw==' } }],
-    ])('emits and stores %s as unknown', async (_label, message) => {
-      const { onMessage } = await fireLive('UNK1', message);
+    ])('emits and stores %s as unknown, and logs what it holds', async (_label, message) => {
+      const { onMessage, debug } = await fireLive('UNK1', message);
+      expect(debug).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ action: 'baileys_keep_unmapped', msgId: 'UNK1', keys: Object.keys(message) }),
+      );
       expect(onMessage).toHaveBeenCalledTimes(1);
       // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
       expect((onMessage.mock.calls[0][0] as { type: string }).type).toBe('unknown');
       expect(fakeStore.put).toHaveBeenCalledTimes(1);
     });
+
+    it.each(['spoilerMessage', 'groupMentionedMessage', 'questionMessage'])(
+      'emits %s as the text it holds',
+      async name => {
+        const { onMessage } = await fireLive('WRAP1', { [name]: { message: { conversation: 'inside' } } });
+        expect(onMessage).toHaveBeenCalledTimes(1);
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+        expect(onMessage.mock.calls[0][0]).toMatchObject({ id: 'WRAP1', type: 'text', body: 'inside' });
+      },
+    );
 
     it('emits a real message that arrives bundled with a sender-key distribution', async () => {
       const { onMessage } = await fireLive('SKDM_TEXT', {
@@ -4816,6 +4830,23 @@ describe('BaileysAdapter media sends', () => {
       BadRequestException,
     );
     expect(fakeSock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'the last part of its URL',
+      { data: 'https://cdn.example/blobs/a1/Invoice%20December.pdf?x=1' },
+      'Invoice December.pdf',
+    ],
+    ['the name given', { data: 'https://cdn.example/a1.pdf', filename: 'Invoice.pdf' }, 'Invoice.pdf'],
+    ['file, for a URL without a name', { data: 'https://cdn.example/a1/' }, 'file'],
+    ['file, for bytes', { data: Buffer.from([1]) }, 'file'],
+  ])('names a document after %s', async (_what, media, fileName) => {
+    (loadRemoteMediaBuffer as jest.Mock).mockResolvedValue({ data: Buffer.from([9]), mimetype: 'application/pdf' });
+    const adapter = await ready();
+    await adapter.sendDocumentMessage('628111@s.whatsapp.net', { mimetype: 'application/pdf', ...media });
+    const [, content] = fakeSock.sendMessage.mock.calls[0] as [string, Record<string, unknown>];
+    expect(content.fileName).toBe(fileName);
   });
 
   it('sendImageMessage sends a Buffer image with caption + mimetype', async () => {

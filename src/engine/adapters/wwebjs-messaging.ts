@@ -17,6 +17,7 @@ import { BadRequestException, NotImplementedException } from '@nestjs/common';
 import { MessageNotFoundError } from '../../common/errors/message-not-found.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
+import { filenameFromUrl } from '../../common/media/media-url';
 import { chatKind, userPart } from '../identity/wa-id';
 import {
   chatHistoryMediaBudgetBytes,
@@ -219,15 +220,7 @@ export async function loadRemoteMedia(url: string, sessionProxyUrl: string | und
   // `sessionProxyUrl` routes the fetch through this session's egress proxy (#1626); the browser's
   // own requests already ride Chromium's --proxy-server, this one is made by the gateway itself.
   const { data, mimetype } = await loadRemoteMediaBuffer(url, sessionProxyUrl);
-  // The pathname keeps its percent-encoding, and the recipient would see `Laporan%20Bulanan.pdf`. A
-  // malformed escape keeps the raw name, and a decoded slash is replaced so the label stays one name.
-  let filename = new URL(url).pathname.split('/').pop() || undefined;
-  try {
-    filename = filename && decodeURIComponent(filename).replace(/[/\\]/g, '_');
-  } catch {
-    // URIError: keep the raw basename.
-  }
-  return new MessageMedia(mimetype || 'application/octet-stream', data.toString('base64'), filename);
+  return new MessageMedia(mimetype || 'application/octet-stream', data.toString('base64'), filenameFromUrl(url));
 }
 
 /**

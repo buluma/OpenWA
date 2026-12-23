@@ -23,8 +23,10 @@ import {
   isNoiseOnly,
   mapBaileysMessageType,
   mapBaileysStatus,
+  normalizeBaileysContent,
   setBaileysText,
   storedKeyInChatPersisted,
+  UNOPENED_WRAPPERS,
   withoutFastRatchetDistribution,
   withoutNonContentMessage,
 } from './baileys-message-mapper';
@@ -1364,6 +1366,9 @@ describe('what is no message of its own', () => {
       ['a distribution with its context info', { [FAST_RATCHET]: {}, messageContextInfo: {} }],
       ['a history-sync notice', { messageHistoryNotice: {} }],
       ['a history bundle', { messageHistoryBundle: {} }],
+      ['the ring of a group call', { call: {} }],
+      ["a share of a group's root key", { groupRootKeyShare: {} }],
+      ["a chat's root secret", { rootSecretDistributeMessage: {}, messageContextInfo: {} }],
     ])('holds for %s', (_what, content) => {
       expect(isNoiseOnly(content)).toBe(true);
     });
@@ -1437,7 +1442,7 @@ describe('what is no message of its own', () => {
     it.each<[string, Record<string, unknown>]>([
       ['a text', { conversation: 'hi' }],
       ['a text that merged after a fast-ratchet distribution', { [FAST_RATCHET]: {}, conversation: 'hi' }],
-      ['a message with no type that is not noise', { [FAST_RATCHET]: {}, call: {} }],
+      ['a message with no type that is not noise', { [FAST_RATCHET]: {}, chat: {} }],
       ['a message context info alone, which reaches consumers as unknown', { messageContextInfo: {} }],
     ])('does not hold for %s', (_what, content) => {
       expect(isNonContent(content as proto.IMessage, libraryContentType)).toBe(false);
@@ -1603,5 +1608,44 @@ describe('what is no message of its own', () => {
     ])('returns what it is given for %s', (_what, msg) => {
       expect(withoutFastRatchetDistribution(msg)).toBe(msg);
     });
+  });
+});
+
+describe('containers the library leaves closed', () => {
+  // As Baileys does: opens a disappearing chat's envelope and leaves these.
+  const normalize = ((m?: { ephemeralMessage?: { message?: unknown } }) => m?.ephemeralMessage?.message ?? m) as never;
+
+  it.each(UNOPENED_WRAPPERS.map(name => [name]))('opens %s, also inside a disappearing chat', name => {
+    const wrapped = { [name]: { message: { conversation: 'hi' } } };
+    expect(normalizeBaileysContent(wrapped, normalize)).toEqual({ conversation: 'hi' });
+    expect(normalizeBaileysContent({ ephemeralMessage: { message: wrapped } }, normalize)).toEqual({
+      conversation: 'hi',
+    });
+  });
+
+  it('leaves ordinary content, an empty container and nothing as they are', () => {
+    const text = { conversation: 'hi' };
+    expect(normalizeBaileysContent(text, normalize)).toBe(text);
+    expect(normalizeBaileysContent({ spoilerMessage: {} }, normalize)).toEqual({ spoilerMessage: {} });
+    expect(normalizeBaileysContent(undefined, normalize)).toBeUndefined();
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a note about a status someone shared on', { statusNotificationMessage: {} }],
+    ['an option added to a poll', { pollAddOptionMessage: {} }],
+    ["a notice of a chat's sharing setting", { limitSharingMessage: {} }],
+    ["a notice of a chat's advanced privacy", { acp2SettingMessage: {} }],
+    ["a request for a bot's greeting", { protocolMessage: { type: 18 } }],
+  ])('%s is no message of its own', (_what, content) => {
+    expect(isNonContent(content, ((c?: object) => Object.keys(c ?? {})[0]) as never)).toBe(true);
+  });
+
+  it('a delete, which the live path applies, is not dropped as one', () => {
+    expect(isNonContent({ protocolMessage: { type: 0 } }, (() => 'protocolMessage') as never)).toBe(false);
+  });
+
+  it('types and reads a poll of the newest kind', () => {
+    expect(mapBaileysMessageType('pollCreationMessageV6', false)).toBe('poll');
+    expect(extractBaileysBody({ pollCreationMessageV6: { name: 'Lunch?' } })).toBe('Lunch?');
   });
 });

@@ -26,12 +26,19 @@ export const BAILEYS_NON_CONTENT_TYPES: ReadonlySet<string> = new Set([
   'encEventResponseMessage',
   'secretEncryptedMessage',
   'encCommentMessage',
+  'pollAddOptionMessage',
+  'statusNotificationMessage',
+  'limitSharingMessage',
+  'acp2SettingMessage',
   // A scheduled message still sealed. Baileys hands it over again under the same id, with its content, once WhatsApp
   // sends the key; a stored placeholder would make that delivery a duplicate.
   'conditionalRevealMessage',
 ]);
 
 const FAST_RATCHET_DISTRIBUTION = 'fastRatchetKeySenderKeyDistributionMessage';
+
+/** `ProtocolMessage.Type.REQUEST_WELCOME_MESSAGE`: a client asks a bot to greet it. */
+const REQUEST_WELCOME_MESSAGE = 18 as proto.Message.ProtocolMessage.Type;
 
 /**
  * Top-level Message keys that carry no user content: sender-key distributions (Signal traffic every group participant
@@ -44,6 +51,10 @@ export const PROTOCOL_NOISE_KEYS: ReadonlySet<string> = new Set([
   'messageContextInfo',
   'messageHistoryNotice',
   'messageHistoryBundle',
+  'groupRootKeyShare',
+  'rootSecretDistributeMessage',
+  // Baileys makes a message of a ringing group call, besides the `call` event that reports it.
+  'call',
 ]);
 
 /** The helpers of the loaded library that name the content a message carries. */
@@ -61,6 +72,47 @@ export function isNoiseOnly(content: object | null | undefined, ciphertextStub =
     keys.every(key => PROTOCOL_NOISE_KEYS.has(key)) &&
     (ciphertextStub || keys.some(key => key !== 'messageContextInfo'))
   );
+}
+
+/**
+ * The `FutureProofMessage` envelopes around ordinary content that WhatsApp Web opens and Baileys'
+ * `normalizeMessageContent` does not.
+ */
+export const UNOPENED_WRAPPERS = [
+  'lottieStickerMessage',
+  'groupMentionedMessage',
+  'spoilerMessage',
+  'botInvokeMessage',
+  'botForwardedMessage',
+  'botGroupParticipantMessage',
+  'questionMessage',
+  'questionReplyMessage',
+  'newsletterAdminProfileMessage',
+  'newsletterAdminProfileStatusMessage',
+  'newsletterScheduledMessage',
+  'audioStickerPackMessage',
+] as const;
+
+/** The content inside the first of {@link UNOPENED_WRAPPERS} a normalized message carries. */
+export const unopenedInner = (content: proto.IMessage | null | undefined): proto.IMessage | undefined =>
+  UNOPENED_WRAPPERS.map(name => content?.[name]?.message).find(Boolean) ?? undefined;
+
+/**
+ * Unwrap a Baileys message's protobuf envelopes, including those Baileys leaves closed ({@link UNOPENED_WRAPPERS}).
+ * Bounded to five passes like Baileys' own `normalizeMessageContent`.
+ */
+export function normalizeBaileysContent(
+  message: proto.IMessage | null | undefined,
+  normalizeMessageContent?: ContentTypeLib['normalizeMessageContent'],
+): proto.IMessage | undefined {
+  let current: proto.IMessage | undefined = message ?? undefined;
+  for (let depth = 0; depth < 5 && current; depth++) {
+    const normalized: proto.IMessage = normalizeMessageContent?.(current) ?? current;
+    const inner = unopenedInner(normalized);
+    if (!inner) return normalized;
+    current = inner;
+  }
+  return current;
 }
 
 /**
@@ -97,8 +149,8 @@ export function withoutFastRatchetDistribution<T extends { message?: proto.IMess
 }
 
 /**
- * Whether a normalized message is none of its own: protocol noise alone, or a type that only changes or annotates
- * another message (BAILEYS_NON_CONTENT_TYPES). The live path and the history capture drop such a message, and every
+ * Whether a normalized message is none of its own: protocol noise alone, a request for a bot's greeting, or a type that
+ * only changes or annotates another message (BAILEYS_NON_CONTENT_TYPES). The live path and the history capture drop such a message, and every
  * list that has to agree with them asks this.
  */
 export function isNonContent(
@@ -106,7 +158,11 @@ export function isNonContent(
   getContentType: ContentTypeLib['getContentType'],
 ): boolean {
   const type = contentTypeOf(content, getContentType);
-  return isNoiseOnly(content) || (type !== undefined && BAILEYS_NON_CONTENT_TYPES.has(type));
+  return (
+    isNoiseOnly(content) ||
+    content?.protocolMessage?.type === REQUEST_WELCOME_MESSAGE ||
+    (type !== undefined && BAILEYS_NON_CONTENT_TYPES.has(type))
+  );
 }
 
 /**
@@ -135,7 +191,8 @@ export function withoutNonContentMessage(
   const last = update.messages?.[0]?.message;
   if (!lib || !last?.message || last.messageStubType) return update;
   if (last.key?.fromMe === true ? Object.hasOwn(update, 'unreadCount') : update.unreadCount !== 1) return update;
-  if (!isNonContent(lib.normalizeMessageContent(last.message) ?? last.message, lib.getContentType)) return update;
+  if (!isNonContent(normalizeBaileysContent(last.message, lib.normalizeMessageContent), lib.getContentType))
+    return update;
   const rest = { ...update };
   delete rest.unreadCount;
   delete rest.conversationTimestamp;
@@ -203,6 +260,7 @@ export function mapBaileysMessageType(
     case 'pollCreationMessageV3':
     case 'pollCreationMessageV4':
     case 'pollCreationMessageV5':
+    case 'pollCreationMessageV6':
       // Native polls; WhatsApp bumps the content key across versions, all map to the same neutral type.
       // V4 and V5 are read from the pinned library's proto schema (see pollCreationOf).
       return 'poll';
@@ -265,6 +323,7 @@ export interface BaileysBodyContent {
   pollCreationMessageV2?: { name?: string | null } | null;
   pollCreationMessageV3?: { name?: string | null } | null;
   pollCreationMessageV5?: { name?: string | null } | null;
+  pollCreationMessageV6?: { name?: string | null } | null;
   /** A wrapper whose inner message carries the poll under one of the keys above. */
   pollCreationMessageV4?: { message?: PollCreationKeys<{ name?: string | null }> | null } | null;
   /** A shared WhatsApp event; only its display name is surfaced as text. */
@@ -298,6 +357,7 @@ interface PollCreationKeys<P> {
   pollCreationMessageV2?: P | null;
   pollCreationMessageV3?: P | null;
   pollCreationMessageV5?: P | null;
+  pollCreationMessageV6?: P | null;
 }
 
 /**
@@ -312,6 +372,7 @@ const pollCreationOf = <P>(content: PollCreationKeys<P> | null | undefined): P |
   content?.pollCreationMessageV2 ??
   content?.pollCreationMessageV3 ??
   content?.pollCreationMessageV5 ??
+  content?.pollCreationMessageV6 ??
   undefined;
 
 /**
@@ -344,6 +405,7 @@ export function extractBaileysBody(content: BaileysBodyContent): string {
     pollQuestion(content.pollCreationMessageV2?.name) ??
     pollQuestion(content.pollCreationMessageV3?.name) ??
     pollQuestion(content.pollCreationMessageV5?.name) ??
+    pollQuestion(content.pollCreationMessageV6?.name) ??
     pollQuestion(pollCreationOf(content.pollCreationMessageV4?.message)?.name) ??
     content.eventMessage?.name ??
     content.buttonsResponseMessage?.selectedDisplayText ??
@@ -375,6 +437,8 @@ const CONTENT_WRAPPERS = [
   'associatedChildMessage',
   'groupStatusMessage',
   'groupStatusMessageV2',
+  'audioStickerMessage',
+  ...UNOPENED_WRAPPERS,
 ] as const;
 
 /**

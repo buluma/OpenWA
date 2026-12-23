@@ -35,8 +35,11 @@ import {
   setBaileysText,
   storedKeyInChatPersisted,
   withoutFastRatchetDistribution,
+  normalizeBaileysContent,
+  UNOPENED_WRAPPERS,
 } from './baileys-message-mapper';
 import { loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
+import { filenameFromUrl } from '../../common/media/media-url';
 import { BadRequestException, InternalServerErrorException } from '@nestjs/common';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
@@ -249,7 +252,7 @@ async function toWebpSticker(data: Buffer, mimetype: string): Promise<Buffer> {
 const GENERIC_FETCHED_TYPES = new Set(['', 'application/octet-stream', 'binary/octet-stream']);
 
 /**
- * Resolve a MediaInput's data (Buffer | base64 string | http(s) URL) to bytes + mimetype.
+ * Resolve a MediaInput's data (Buffer | base64 string | http(s) URL) to bytes + mimetype, and to the name the URL gives.
  *
  * `sessionProxyUrl` is this session's egress proxy, which the URL fetch leaves through (#1626). It
  * is required, not optional, so a new call site cannot fetch direct on a proxied session by omission.
@@ -262,7 +265,7 @@ export async function resolveMediaBuffer(
   media: MediaInput,
   sessionProxyUrl: string | undefined,
   fallbackType?: string,
-): Promise<{ data: Buffer; mimetype: string }> {
+): Promise<{ data: Buffer; mimetype: string; filename?: string }> {
   if (Buffer.isBuffer(media.data)) {
     return { data: media.data, mimetype: media.mimetype };
   }
@@ -276,7 +279,11 @@ export async function resolveMediaBuffer(
     // outbound relay).
     const callerMimetype = media.mimetype && media.mimetype !== 'application/octet-stream' ? media.mimetype : null;
     const unknown = fallbackType !== undefined && GENERIC_FETCHED_TYPES.has(fetched.mimetype.toLowerCase());
-    return { data: fetched.data, mimetype: callerMimetype ?? (unknown ? fallbackType : fetched.mimetype) };
+    return {
+      data: fetched.data,
+      mimetype: callerMimetype ?? (unknown ? fallbackType : fetched.mimetype),
+      filename: filenameFromUrl(media.data),
+    };
   }
   return { data: Buffer.from(media.data, 'base64'), mimetype: media.mimetype };
 }
@@ -377,6 +384,8 @@ const FORWARD_MESSAGE_WRAPPERS = [
   'pollCreationOptionImageMessage',
   'groupStatusMessage',
   'groupStatusMessageV2',
+  'audioStickerMessage',
+  ...UNOPENED_WRAPPERS,
 ] as const;
 
 /**
@@ -726,13 +735,17 @@ export class BaileysMessaging {
 
   async sendDocumentMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     this.host.ensureReady();
-    const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl(), 'application/octet-stream');
+    const { data, mimetype, filename } = await resolveMediaBuffer(
+      media,
+      this.host.sessionProxyUrl(),
+      'application/octet-stream',
+    );
     return this.sendContent(
       chatId,
       {
         document: data,
         mimetype,
-        fileName: media.filename ?? 'file',
+        fileName: media.filename || filename || 'file',
         caption: media.caption,
         ...this.withMentions(media.mentions),
       },
@@ -856,7 +869,7 @@ export class BaileysMessaging {
     await this.assertStoredInChat(quoted, chatId, messageId, socket);
 
     const b = await this.host.loadLib();
-    const normalized = b.normalizeMessageContent(quoted.message ?? undefined) ?? quoted.message ?? {};
+    const normalized = normalizeBaileysContent(quoted.message, b.normalizeMessageContent) ?? {};
     const contentType = b.getContentType(normalized);
     const resolved = resolveBaileysButtonClick(normalized, contentType, buttonId, text);
     if (!resolved.ok) {
@@ -883,6 +896,10 @@ export class BaileysMessaging {
     // fails when the id is not in it). Same check the star and react paths already apply.
     await this.assertStoredInChat(stored, fromChatId, messageId, socket);
     const cleanedMessage = stripForwardProtocolKeys(stored.message);
+    const { normalizeMessageContent } = await this.host.loadLib();
+    if (!Object.keys(normalizeBaileysContent(cleanedMessage, normalizeMessageContent) ?? {}).length) {
+      throw new BadRequestException(`message ${messageId} holds no content to forward`);
+    }
     const forward = cleanedMessage === stored.message ? stored : { ...stored, message: cleanedMessage };
     return this.sendContent(toChatId, { forward }, undefined, socket);
   }
@@ -994,7 +1011,7 @@ export class BaileysMessaging {
     this.host.recordMessageEdit(target.key.remoteJid ?? chatId, messageId, body);
     // A later quote must carry the updated text even before the edit's echo arrives.
     await this.changeStored(messageId, stored => {
-      const content = b.normalizeMessageContent(stored.message ?? undefined);
+      const content = normalizeBaileysContent(stored.message, b.normalizeMessageContent);
       return content && setBaileysText(content, body) ? stored : null;
     });
     // Both fields describe the EDITED MESSAGE, not the protocol envelope that carried the edit.
@@ -1189,7 +1206,7 @@ export class BaileysMessaging {
       let type: MessageType | undefined;
       try {
         if (sent.message) {
-          const normalized = b.normalizeMessageContent(sent.message) ?? sent.message;
+          const normalized = normalizeBaileysContent(sent.message, b.normalizeMessageContent) ?? sent.message;
           type = mapBaileysMessageType(
             b.getContentType(normalized),
             normalized.audioMessage?.ptt === true,
@@ -1280,7 +1297,7 @@ export class BaileysMessaging {
     try {
       const b = await this.host.loadLib();
       if (!sent.message || !sent.key?.remoteJid) return;
-      const normalizedRoot = b.normalizeMessageContent(sent.message) ?? sent.message;
+      const normalizedRoot = normalizeBaileysContent(sent.message, b.normalizeMessageContent) ?? sent.message;
       const contentType = b.getContentType(normalizedRoot);
       // protocol / reaction / empty own messages carry no neutral "sent" content.
       if (!contentType || contentType === 'protocolMessage' || contentType === 'reactionMessage') return;
@@ -1326,7 +1343,7 @@ export class BaileysMessaging {
     if (edited === undefined) return found;
     const b = await this.host.loadLib();
     const copy = JSON.parse(JSON.stringify(found, b.BufferJSON.replacer), b.BufferJSON.reviver) as WAMessage;
-    const content = b.normalizeMessageContent(copy.message ?? undefined);
+    const content = normalizeBaileysContent(copy.message, b.normalizeMessageContent);
     if (content) setBaileysText(content, edited);
     return copy;
   }

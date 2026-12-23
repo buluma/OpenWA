@@ -37,7 +37,9 @@ import {
   keyParticipant,
   mapBaileysEventResponseType,
   mapBaileysStatus,
+  normalizeBaileysContent,
   setBaileysText,
+  unopenedInner,
   withoutFastRatchetDistribution,
 } from './baileys-message-mapper';
 import { buildEditedMessage } from './message-mapper';
@@ -233,6 +235,15 @@ function mediaSubMessage(normalized: NonNullable<WAMessage['message']>) {
     normalized.documentMessage ??
     normalized.stickerMessage
   );
+}
+
+/**
+ * The message with its content out of a container Baileys leaves closed, for the library's own media download, which
+ * would find no media in it. Any other message is returned as it is.
+ */
+function withOpenedContent(b: Pick<typeof BaileysLib, 'normalizeMessageContent'>, msg: WAMessage): WAMessage {
+  if (!unopenedInner(b.normalizeMessageContent(msg.message ?? undefined) ?? msg.message)) return msg;
+  return { ...msg, message: normalizeBaileysContent(msg.message, b.normalizeMessageContent) };
 }
 
 export interface BaileysEventsHost {
@@ -683,7 +694,7 @@ export class BaileysEvents {
     for (const [id, { key, message, timestamp, order }] of this.inboundInFlight) {
       if (key.fromMe === true || !key.remoteJid) continue;
       if (b) {
-        const type = b.getContentType(b.normalizeMessageContent(message ?? undefined) ?? message ?? undefined);
+        const type = b.getContentType(normalizeBaileysContent(message, b.normalizeMessageContent));
         if (!b.isRealMessage({ key, message }) || (type !== undefined && BAILEYS_NON_CONTENT_TYPES.has(type))) continue;
       }
       received.push({ chatJid: baileysChatJid(key.remoteJid, key.participant, false), id, timestamp, order });
@@ -754,7 +765,7 @@ export class BaileysEvents {
   plannedMediaDownload(b: typeof BaileysLib | undefined, msg: WAMessage): boolean {
     if (!b) return true;
     const ownStatusPost = msg.key.fromMe === true && msg.key.remoteJid === 'status@broadcast';
-    const normalized = b.normalizeMessageContent(msg.message ?? undefined) ?? msg.message ?? undefined;
+    const normalized = normalizeBaileysContent(msg.message, b.normalizeMessageContent);
     return (
       isBaileysMediaType(contentTypeOf(normalized, b.getContentType)) &&
       !ownStatusPost &&
@@ -899,7 +910,7 @@ export class BaileysEvents {
       // type drives routing here AND mapMessage. The protocol and reaction branches below read the
       // normalized content too: a client wraps an edit in `editedMessage`, and `ephemeralMessage` can hold
       // a revoke or a reaction just as well, so the raw root does not always carry them.
-      let normalizedRoot = b.normalizeMessageContent(msg.message ?? undefined) ?? msg.message ?? undefined;
+      let normalizedRoot = normalizeBaileysContent(msg.message, b.normalizeMessageContent);
       let contentType = contentTypeOf(normalizedRoot, b.getContentType);
       // A contact's edit, and a reaction in some chats, arrive encrypted under the secret of the message
       // they change. Read with the stored original's secret, they are handled below as the plain
@@ -994,6 +1005,14 @@ export class BaileysEvents {
         ticket: opts.ticket,
         yieldSlot: opts.yieldSlot,
       });
+      if (incoming.type === 'unknown') {
+        this.host.logger.debug('Keeping a message of a kind the gateway does not map', {
+          action: 'baileys_keep_unmapped',
+          msgId: storedId,
+          remoteJid,
+          keys: Object.keys(normalizedRoot ?? {}),
+        });
+      }
       // Stored before it is announced: whoever hears about this message may act on it at once (a quoted
       // reply, a reaction, a read receipt), and the store holds a read of an id until its write lands.
       // A message deleted for everyone or edited while it was being processed is stored as the change
@@ -1005,7 +1024,7 @@ export class BaileysEvents {
       if (editedBody !== undefined) {
         // A copy, so the edit reaches neither Baileys' object nor anyone else holding it.
         toStore = JSON.parse(JSON.stringify(msg, b.BufferJSON.replacer), b.BufferJSON.reviver) as WAMessage;
-        const content = b.normalizeMessageContent(toStore.message ?? undefined);
+        const content = normalizeBaileysContent(toStore.message, b.normalizeMessageContent);
         if (content) setBaileysText(content, editedBody);
         // The session is told of the edit too, with a ticket at once and without one right after the emit, and
         // compares it with the text the message arrived with. It is told even when the latest edit restored that
@@ -1256,7 +1275,7 @@ export class BaileysEvents {
         // MESSAGE_EDIT wraps the message's latest content. Normalize that INNER content separately
         // so captions, type, PTT, media presence and mentions describe the edited value rather than
         // the outer protocol envelope.
-        const normalizedEdited = b.normalizeMessageContent(pm.editedMessage ?? undefined) ?? pm.editedMessage ?? {};
+        const normalizedEdited = normalizeBaileysContent(pm.editedMessage, b.normalizeMessageContent) ?? {};
         const editedContentType = b.getContentType(normalizedEdited);
         const editedSubMessage =
           normalizedEdited.extendedTextMessage ??
@@ -1334,7 +1353,7 @@ export class BaileysEvents {
         if (opts.generation !== this.storeGeneration) return;
         this.changeStoredMessage(edited.messageId, stored => {
           const content = this.mayChange(stored.key, msg.key, false, resolveStored)
-            ? b.normalizeMessageContent(stored.message ?? undefined)
+            ? normalizeBaileysContent(stored.message, b.normalizeMessageContent)
             : undefined;
           return content && setBaileysText(content, edited.body) ? stored : null;
         });
@@ -2065,7 +2084,7 @@ export class BaileysEvents {
     }
     if (stored?.message) {
       const b = await this.host.loadLib();
-      const name = b.normalizeMessageContent(stored.message)?.eventMessage?.name;
+      const name = normalizeBaileysContent(stored.message, b.normalizeMessageContent)?.eventMessage?.name;
       if (name) event.eventName = name;
     }
     callback(event);
@@ -2714,7 +2733,7 @@ export class BaileysEvents {
     if (skipMediaDownload || !isMediaDownloadEnabled()) {
       // Emit the omitted marker so the media field is present (webhook/n8n/dashboard contract).
       // mimetype is available pre-download from the message content.
-      const normalizedContent = b.normalizeMessageContent(content) ?? content;
+      const normalizedContent = normalizeBaileysContent(content, b.normalizeMessageContent) ?? content;
       const subMessage = mediaSubMessage(normalizedContent);
       return {
         mimetype: subMessage?.mimetype ?? '',
@@ -2724,9 +2743,9 @@ export class BaileysEvents {
       };
     }
 
-    // normalizeMessageContent unwraps documentWithCaptionMessage / viewOnceMessage / ephemeralMessage
+    // normalizeBaileysContent unwraps documentWithCaptionMessage / viewOnceMessage / ephemeralMessage
     // so we reach the inner media sub-message — needed BEFORE download for the declared-size pre-gate.
-    const normalizedContent = b.normalizeMessageContent(content) ?? content;
+    const normalizedContent = normalizeBaileysContent(content, b.normalizeMessageContent) ?? content;
     const subMessage = mediaSubMessage(normalizedContent);
     const mimetype = subMessage?.mimetype ?? '';
     const filename = normalizedContent.documentMessage?.fileName ?? undefined;
@@ -2762,7 +2781,7 @@ export class BaileysEvents {
       }
       // Stream-download with a running-total abort so a sender who understates fileLength still
       // can't materialise an over-cap blob. For under-cap media this yields the identical buffer.
-      const buf = await this.downloadInboundMediaCapped(msg, maxBytes);
+      const buf = await this.downloadInboundMediaCapped(withOpenedContent(b, msg), maxBytes);
       if (buf === null) {
         // Nothing proves the real size, so report the declared one, as the failure branch below does.
         this.host.logger.warn('Inbound media download passed MEDIA_DOWNLOAD_TIMEOUT_MS; emitting omitted marker', {
@@ -2816,7 +2835,7 @@ export class BaileysEvents {
     // (ephemeralMessage), a captioned document (documentWithCaptionMessage) and viewOnce/edited wrappers
     // nest the real payload under an inner message, so the raw wrapper exposes none at top level.
     // Identity no-op when unwrapped.
-    const normalized = b.normalizeMessageContent(content) ?? content;
+    const normalized = normalizeBaileysContent(content, b.normalizeMessageContent) ?? content;
 
     // Body: text first, then media caption, then WhatsApp Business interactive shapes (#562).
     const body = extractBaileysBody(normalized);
