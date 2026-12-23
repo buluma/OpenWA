@@ -33,7 +33,7 @@
  * Backported from upstream rmyndharis/OpenWA 16e072367 and c1375d387, without the second part upstream
  * added in 001bada3b (holding a pairing's chat updates), which needs adapter support this fork lacks.
  *
- * **RETIRE THIS** once @whiskeysockets/baileys keeps these events itself. 7.1.1 still drops all three.
+ * **RETIRE THIS** once @whiskeysockets/baileys keeps these events itself. 7.2.4 still drops all three.
  */
 'use strict';
 

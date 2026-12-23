@@ -1,11 +1,11 @@
 # 29 - Engine Capability Matrix
 
 Three-way comparison of every capability: the **Baileys library** (`@whiskeysockets/baileys`
-7.2.0), the **whatsapp-web.js library** (1.34.7), and what **OpenWA actually exposes** through
+7.2.4), the **whatsapp-web.js library** (1.34.7), and what **OpenWA actually exposes** through
 its adapter layer and REST API — including which "supported" cells only work because OpenWA patches
-the installed library. Coverage is total: all 113 `IWhatsAppEngine` methods (29.4), **all 165
-Baileys + 81 whatsapp-web.js library methods** (29.5), all 34 + 31 library events (29.5.4), and all
-14 install-time patches (29.3). If it exists upstream or in OpenWA, it has a row here.
+the installed library. Coverage is total: all 113 `IWhatsAppEngine` methods (29.4), **all 181
+Baileys + 81 whatsapp-web.js library methods** (29.5), all 36 + 31 library events (29.5.4), and all
+13 install-time patches (29.3). If it exists upstream or in OpenWA, it has a row here.
 
 ## 29.1 How to read this matrix
 
@@ -51,7 +51,7 @@ flowchart LR
         SVC --> STORE["OpenWA-side stores"]
     end
     WA --> WLIB["whatsapp-web.js 1.34.7<br/>+ 10 OpenWA patches"]
-    BA --> BLIB["@whiskeysockets/baileys 7.2.0<br/>+ 4 OpenWA patches"]
+    BA --> BLIB["@whiskeysockets/baileys 7.2.4<br/>+ 3 OpenWA patches"]
     WLIB --> WEB["WhatsApp Web<br/>headless Chromium"]
     BLIB --> WAS["WhatsApp servers<br/>browser-free socket"]
     WA -.->|"not-available"| E["EngineNotSupportedError<br/>HTTP 501"]
@@ -128,14 +128,14 @@ wrong interface method. Those three remain reader-verified.
 
 ## 29.3 Install-time patches OpenWA applies to the libraries
 
-OpenWA ships fourteen exact, self-disabling source transforms over the installed engines. Each runs at
+OpenWA ships thirteen exact, self-disabling source transforms over the installed engines. Each runs at
 `bun install` (`scripts/postinstall.js`) and again in the Docker production stage. A recognized repaired
 source shape makes the patcher a no-op. Every image transform fails on an unknown shape. The Puppeteer
 compatibility transform also fails a source install; the other transforms run with `--best-effort` there.
 Retire the pairing guard patch once an upstream release stops the QR timer when `creds.me` is set.
 Baileys 7.1.1 carries the app-state resync bound, the media stream error fix and the media download
-`AbortSignal` fix, and 7.2.0 the CIPHERTEXT retry fix, so the patchers that added them are gone; their
-numbers (🔧⁵, 🔧¹⁴, 🔧¹⁶, 🔧¹⁷) are not reused.
+`AbortSignal` fix, and the pinned version also the CIPHERTEXT retry fix and the channel-creation parse fix, so the
+patchers that added them are gone; their numbers (🔧⁵, 🔧⁶, 🔧¹⁴, 🔧¹⁶, 🔧¹⁷) are not reused.
 
 A best-effort refusal appears as one line of a long install transcript. So each patcher also exports an
 `isApplied()` predicate, its own stand-down branch read back against the installed file, and each engine reports the patches
@@ -143,7 +143,7 @@ it is missing as it starts (`src/engine/adapters/engine-patch-status.ts`; 🔧¹
 check described below). The report is diagnostic, not preventive: startup continues, so a session
 reaching READY is not evidence that every patch landed. See docs/12 for the operator procedure.
 
-### 29.3.1 The fourteen patches
+### 29.3.1 The thirteen patches
 
 | #    | Patcher                                                    | Library target                       | What it repairs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Stand-down predicate                                                                                                                                                                                                                                                                                                                                                  |
 | ---- | ---------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -151,8 +151,7 @@ reaching READY is not evidence that every patch landed. See docs/12 for the oper
 | 🔧²  | `scripts/patch-wwebjs-status.js`                           | whatsapp-web.js injected status send | Two independent breakages in current WhatsApp Web builds: (1) the `canCheckStatusRankingPosterGating()` helper is gone and its call threw before any status send — now called when present, `false` (pre-gating meaning) when not; (2) `sendStatusMediaMsgAction` changed signature from positional `(msg, mediaUpdate)` to a single options object — adopted from upstream PR #201816. The two edits of the media repair are all-or-nothing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | exact-shape match; unknown shape fails the build.                                                                                                                                                                                                                                                                                                                     |
 | 🔧³  | `scripts/patch-wwebjs-newsletter-preview.js`               | whatsapp-web.js `Injected/Utils.js`  | Link-preview generation omitted the destination chat, so WhatsApp Web could not select the newsletter preview transport: `getLinkPreview(link)` → `getLinkPreview(link, chat)`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | exact-shape match; unknown shape fails the build.                                                                                                                                                                                                                                                                                                                     |
 | 🔧⁴  | `scripts/patch-wwebjs-ready-sync.js`                       | whatsapp-web.js readiness pipeline   | Two live-observed races: on a warm profile the page can reach `hasSynced=true` before the edge listener attaches (the whole post-auth pipeline silently never runs), and a partial `attachEventListeners` failure was swallowed (message bridge dead while sends still work). Adds an `eventsAttached` completion marker and fires the handler once when the level is already true; double-fire is deduped by the adapter.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | exact-shape, one group all-or-nothing; unknown shape fails the build.                                                                                                                                                                                                                                                                                                 |
-| 🔧⁶  | `scripts/patch-baileys-newsletter-create.js`               | Baileys `lib/Socket/newsletter.js`   | `parseNewsletterCreateResponse` reads `thread.picture.id` eagerly, but `newsletterCreate` sends only `{ name, description }` — there is no picture parameter anywhere in the chain — so `thread.picture` is null on EVERY create and the parse threw for all of them. WhatsApp creates the newsletter server-side BEFORE the response is parsed, so each call returned 500 while leaving a real channel behind, and `createChannel` is non-idempotent, so a client retrying a 5xx leaked one orphan per attempt (confirmed on the test account). `description` has the same defect whenever the caller omits one. The patch reads every nested field defensively so the response's `id` — the only place the new channel's id appears — always survives.                                                                                                                                                                                                                                                                                                                                                                                           | exact-shape match; remove once upstream tolerates a pictureless newsletter.                                                                                                                                                                                                                                                                                           |
-| 🔧¹² | `scripts/patch-baileys-pairing.js`                         | Baileys `lib/Socket/socket.js`       | Baileys 7.2.0 ships pre-login notification ACKs and `companion_reg_refresh` secret rotation upstream, but still keeps the QR timer running after `creds.me` is set, does not clear a prior `qrTimer` on a second `pair-device`, and rotates the secret even while the socket is closed. This patch stops `genPairQR` and `refreshPairingQR` once `creds.me` is set (so running out of QR refs never ends a pairing-code socket), clears any prior `qrTimer` on a new `pair-device`, and skips closed-socket refresh.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Exact-shape match; unknown shape fails the build. Retire once upstream stops the QR timer on `creds.me`, clears prior timers, and guards closed-socket refresh, and recheck the pairing-code timeout.                                                                                                                                                                 |
+| 🔧¹² | `scripts/patch-baileys-pairing.js`                         | Baileys `lib/Socket/socket.js`       | Baileys 7.2.4 ships pre-login notification ACKs and `companion_reg_refresh` secret rotation upstream, but still keeps the QR timer running after `creds.me` is set, does not clear a prior `qrTimer` on a second `pair-device`, and rotates the secret even while the socket is closed. This patch stops `genPairQR` and `refreshPairingQR` once `creds.me` is set (so running out of QR refs never ends a pairing-code socket), clears any prior `qrTimer` on a new `pair-device`, and skips closed-socket refresh.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Exact-shape match; unknown shape fails the build. Retire once upstream stops the QR timer on `creds.me`, clears prior timers, and guards closed-socket refresh, and recheck the pairing-code timeout.                                                                                                                                                                 |
 | 🔧⁷  | `scripts/patch-wwebjs-participant-arity.js`                | whatsapp-web.js `GroupChat.js`       | `removeParticipants`/`promoteParticipants`/`demoteParticipants` resolve each requested id against the group's own member collection and drop what they cannot find, then resolve `{status: 200}` for the batch. Dropping EVERY id left the WA Web request builder an empty repeated field, whose arity assertion threw — the caller saw an unnamed `500` on removal. Promote and demote have no such assertion, so they answered `200` claiming success for people WhatsApp never touched. The patch keeps the resolved array with its holes, skips the call when nothing resolved, and returns `matched` (one boolean per REQUESTED id) so the adapter can report a per-participant outcome instead of inventing one.                                                                                                                                                                                                                                                                                                                                                                                                                             | exact-shape match; remove once upstream reports which participants it acted on.                                                                                                                                                                                                                                                                                       |
 | 🔧⁸  | `scripts/patch-wwebjs-block.js`                            | whatsapp-web.js `Contact.js`         | `Contact.block()`/`unblock()` resolved their target through `getContactToBlockOnlyUseIfNoAssociatedChat`, which WhatsApp Web removed, so both answered an opaque `500` for every id shape. The replacement helpers `handleBlock`/`handleUnblock` are modal-driven UI wrappers that block nothing when called headless, and the server now refuses a phone-keyed block outright (`trying to block a pn contact without a chat`) because individual chats are keyed by LID while wwjs folds every id back to a phone number. Resolves through `WAWebLidMigrationUtils.toUserLid` to the chat-owning identity and calls `blockContact`/`unblockContact` directly, falling back to the original contact when no LID or chat exists. Unblock then unblocks, once each, the other blocklist entries the same person holds under its phone id or LID.                                                                                                                                                                                                                                                                                                     | exact-shape match on both bodies; unknown shape fails the build.                                                                                                                                                                                                                                                                                                      |
 | 🔧⁹  | `scripts/patch-wwebjs-group-description.js`                | whatsapp-web.js `GroupChat.js`       | `GroupChat.setDescription()` calls the page's `WAWebGroupModifyInfoJob.setGroupDescription(chatWid, description, newId, descId)` positionally, but that job now takes a single options object `{desc, groupWid, newDescId, prevDescId}`. The first positional argument lands where the object is read, every field comes back undefined, and `widToGroupJid(undefined)` throws inside the page — reaching the caller as a bare `500` while the library still types the method `Promise<boolean>`. `setGroupSubject` in the same module is still positional, which is why subjects kept working and made the Wid look innocent. The patch sends the options object, takes `newDescId` from `WARandomHex.randomHex(8)` as the product does, and maps an empty description to `desc: null` so it selects the job's delete branch rather than sending an empty body element. The open upstream fix #201895 changes the same call, but keeps `WAWebMsgKey.newId()` and passes an empty description through verbatim, so this patcher will not stand down when it lands and the `desc: null` mapping has to be carried over rather than dropped with it. | exact-shape match; unknown shape fails the build.                                                                                                                                                                                                                                                                                                                     |
@@ -160,14 +159,14 @@ reaching READY is not evidence that every patch landed. See docs/12 for the oper
 | 🔧¹¹ | `scripts/patch-wwebjs-send-error.js`                       | whatsapp-web.js `Client.js`          | A send the page refused reached OpenWA as the minified `t: t`, with nothing but Node frames: puppeteer rebuilds a page-side exception from its class name and description only, and WhatsApp Web's own error classes are minified to one letter and keep their detail in their own properties. The patch wraps the `window.WWebJS.sendMessage` call inside `Client.sendMessage`'s evaluate. A plain `Error`, which is what whatsapp-web.js's own send failures and WhatsApp Web's `No LID for user` already are, is rethrown as the same object, so its text and OpenWA's matching on it are unchanged. Anything else is rethrown as an `Error` reading `page threw {...}`, a capped JSON summary of the WhatsApp Web build actually running, the constructor name, `name`, `message`, `stack` and the value's own properties. Diagnostic only: a successful send returns what it returned before, and the dead-page classifier never reads a captured error as a transport death.                                                                                                                                                                 | exact-shape match; unknown shape fails the build.                                                                                                                                                                                                                                                                                                                     |
 | 🔧¹³ | `scripts/patch-wwebjs-puppeteer.js`                        | whatsapp-web.js `Client.js`          | Use Puppeteer 25 browser connection getters so destroy closes Chromium and logout removes authentication only after closure.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Both exact replacements must match; an unknown or partial shape aborts installation. Stands down when upstream carries both changes.                                                                                                                                                                                                                                  |
 
-| 🔧¹⁵ | `scripts/patch-baileys-status-ack.js` | Baileys `lib/Socket/messages-recv.js` | Acknowledges top-level status stanzas and delivers decodable status messages. Since 7.0.1 the library registers a `CB:status` handler of its own (in 7.2.0 a `handleStatus` wrapper that nacks other JIDs and hands the rest to `handleMessage`) that answers a decrypted status with a receipt and no ack; this patch replaces that wrapper and registration and ends every outcome in one plain ack. | Refuses an unknown source shape or a changed upstream registration. |
+| 🔧¹⁵ | `scripts/patch-baileys-status-ack.js` | Baileys `lib/Socket/messages-recv.js` | Acknowledges top-level status stanzas and delivers decodable status messages. Since 7.0.1 the library registers a `CB:status` handler of its own (in 7.2.4 a `handleStatus` wrapper that nacks other JIDs and hands the rest to `handleMessage`) that answers a decrypted status with a receipt and no ack; this patch replaces that wrapper and registration and ends every outcome in one plain ack. | Refuses an unknown source shape or a changed upstream registration. |
 
 | 🔧¹⁸ | `scripts/patch-baileys-event-buffer.js` | Baileys `lib/Utils/event-buffer.js` | While its event buffer is on (from a linked account's connect until the offline marker or 30 seconds, and around every node the socket processes), Baileys folds what is emitted into one batch per flush, and three of its merges lose data. `groups.update` keeps only the first update of a group, so a second change in the window and a change after a `groupFetchAllParticipating` snapshot never produce `group.update`. `messaging-history.set` drops `lidPnMappings`, so a sync emitted while buffering loses its lid to phone pairs. `messages.update` merges with `Object.assign`, so of several answers to one event only the last reaches `event.response`. The patch keeps the updates of a group as an ordered list, concatenates the pairs and concatenates the RSVPs of a message; every other field keeps the library's merge. | Exact shape, five sites all or nothing; refuses an unknown shape. Stands down on a library that carries all three fixes (a `groups.update` case without the first-wins guard, and a buffer that handles `lidPnMappings` and `eventResponses`); one that carries only some of them is refused, the signal to retire that part. |
 
 ### 29.3.2 Which matrix rows depend on which patch
 
 This is the patch visibility the matrix cells refer to. Every patch is engine-specific (10 on wwjs,
-4 on Baileys), and **no row carries a row-level patch mark on both engines**. The column-wide
+3 on Baileys), and **no row carries a row-level patch mark on both engines**. The column-wide
 patch is a separate matter: 🔧¹ underwrites every wwjs cell, so in that sense every row depends on a
 patch on the wwjs side. "Patch-dependent" below means a patch
 this row needs specifically, which is usually marked in the row and, for the two that cover a whole
@@ -179,13 +178,12 @@ class of rows (🔧⁸ and 🔧¹⁰), stated in the table instead.
 | 🔧² status-send repair      | `postTextStatus`, `postImageStatus`, `postVideoStatus`, `postVoiceStatus` — **wwjs cells only**. Stock 1.34.7 throws before any status send on current WhatsApp Web builds. These four rows are ✅ on both engines, but the wwjs side works only because of this patch.                                                                                                                                                                                                                                                                                  |
 | 🔧³ newsletter link preview | `sendTextMessage` (and any send carrying a link preview) **to a channel JID** on wwjs. Row-marked on `sendTextMessage` as the common case.                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 🔧⁴ ready-sync              | `initialize` on wwjs (warm-restore readiness race). Row-marked.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| 🔧⁶ newsletter-create parse | `createChannel` on **baileys** — without it the call always answers 500 and leaks the channel it just created. Row-marked.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 🔧⁷ participant arity       | `removeParticipants`, `promoteParticipants`, `demoteParticipants` on **wwjs**. Without it a request naming only non-members throws an arity assertion on removal, and promote/demote answer `200` for people WhatsApp never touched; the patch returns one boolean per REQUESTED id so the adapter reports a real per-participant outcome. Row-marked.                                                                                                                                                                                                   |
 | 🔧⁹ group description       | `setGroupDescription` on **wwjs**. Without it every call throws in the page and answers a bare `500`, so the capability is dead rather than degraded; `setGroupSubject` beside it is unaffected. Row-marked.                                                                                                                                                                                                                                                                                                                                             |
 | 🔧⁸ block/unblock           | `blockContact`, `unblockContact` on **wwjs**. Without it both answer an opaque `500` on every id, so the capability is dead rather than degraded; the blocklist read still works, which makes the failure look one-sided.                                                                                                                                                                                                                                                                                                                                |
 | 🔧¹⁰ media send repair      | Every **wwjs** media send built by `processMediaData`: `sendImageMessage`, `sendVideoMessage`, `sendAudioMessage` (voice notes included, through `ptt`), `sendDocumentMessage` and the media status posts. A sticker is built by `processStickerData`, which returns a new object rather than the media model. On the WhatsApp Web builds from 2026-09-17 the library's own id is clobbered by the media model and every such send answers a bare `500`, while text sends keep working. Not row-marked: it covers a whole class of rows rather than one. |
 | 🔧¹¹ send error capture     | No row. Every **wwjs** send that fails in the page reports what the page threw instead of `t: t`, but no cell's outcome depends on it: a send that works without the patch works the same way with it.                                                                                                                                                                                                                                                                                                                                                   |
-| 🔧¹² pairing guards         | No row. Baileys linking by QR or pairing code: once a pairing code was requested (`creds.me` set) the QR timer stops, so running out of refs no longer ends that socket (as it still does upstream in 7.2.0). A new `pair-device` clears any prior timer, and a closed socket skips `companion_reg_refresh` secret rotation.                                                                                                                                                                                                                             |
+| 🔧¹² pairing guards         | No row. Baileys linking by QR or pairing code: once a pairing code was requested (`creds.me` set) the QR timer stops, so running out of refs no longer ends that socket (as it still does upstream in 7.2.4). A new `pair-device` clears any prior timer, and a closed socket skips `companion_reg_refresh` secret rotation.                                                                                                                                                                                                                             |
 
 Rows that are ✅ on **both** engines where one side is patch-dependent: `initialize` (🔧⁴ wwjs),
 `sendTextMessage` (🔧³ wwjs), `postTextStatus` / `postImageStatus` / `postVideoStatus` /
@@ -213,7 +211,7 @@ indiscriminate `catch (ignoredError) { return false; }` appears **once**, in
 So it is not a house style, and the one method carrying it is the one OpenWA answers 501 for and
 never invokes (29.6.2). The patch would repair a path our code does not take. It is also not an
 upstream oversight but a deliberate design choice — a boolean return means discarding the cause — so
-unlike 🔧⁶ there is no upstream fix that would ever retire it.
+there is no upstream fix that would ever retire it.
 
 One real defect did fall out of that count and is **not** patch-shaped: `deleteChannel`'s page body
 opens `if (!channel) return false;` before its try, so its `false` conflates _channel not found_ with
@@ -345,7 +343,7 @@ socket is caught by the transport instead. No REST route: the session watchdog p
 
 | Method                     | Baileys adapter | wwjs adapter 🔧¹ | OpenWA REST     |
 | -------------------------- | --------------- | ---------------- | --------------- |
-| `createChannel`            | ✅🔧⁶           | ✅               | ✅              |
+| `createChannel`            | ✅              | ✅               | ✅              |
 | `deleteChannel`            | ✅              | ✅               | ✅              |
 | `muteChannel`              | ✅              | ✅               | ✅              |
 | `demoteChannelAdmin`       | ✅              | ❌ lib           | ⚠️ baileys only |
@@ -421,7 +419,7 @@ have no route.
 
 ## 29.5 Full engine method inventory — every library method, mapped to OpenWA
 
-This is the backlog view: **all 165 Baileys socket methods and all 81 whatsapp-web.js Client
+This is the backlog view: **all 181 Baileys socket methods and all 81 whatsapp-web.js Client
 methods**, each marked with where OpenWA uses it. The symbol list itself is gated:
 `check-upstream-surface.mjs` extracts the installed libraries' public surface and fails on any
 drift from `scripts/upstream-surface.snapshot.json`, so a library bump forces a review of this
@@ -442,9 +440,9 @@ Exposure column values:
 - **❌ not exposed** — a real library capability with no OpenWA path. **This is the implementation
   backlog.**
 
-### 29.5.1 Baileys — 165 socket methods
+### 29.5.1 Baileys — 181 socket methods
 
-**Messaging & media** (22)
+**Messaging & media** (23)
 
 | Library method                 | OpenWA exposure                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -470,6 +468,7 @@ Exposure column values:
 | `updateMediaMessage`           | ⚙️ internal wiring                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `upsertMessage`                | 🔩 plumbing                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `waitForMessage`               | 🔩 plumbing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `unscheduleMessage`            | ❌ **not exposed**                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 **Groups** (22)
 
@@ -551,14 +550,18 @@ with zero OpenWA surface. Baileys-only; whatsapp-web.js has no community API at 
 | `newsletterUpdatePicture`     | ❌ **not exposed**                           |
 | `subscribeNewsletterUpdates`  | ❌ **not exposed**                           |
 
-**Business & catalog** (12)
+**Business & catalog** (17)
 
 | Library method          | OpenWA exposure                                                                                    |
 | ----------------------- | -------------------------------------------------------------------------------------------------- |
 | `addOrEditQuickReply`   | ❌ **not exposed**                                                                                 |
+| `assignChat`            | ❌ **not exposed**                                                                                 |
 | `fetchMessageHistory`   | ❌ **not exposed**                                                                                 |
+| `getAgents`             | ❌ **not exposed**                                                                                 |
+| `getAssignedChats`      | ❌ **not exposed**                                                                                 |
 | `getBotListV2`          | ❌ **not exposed**                                                                                 |
 | `getBusinessProfile`    | ❌ **not exposed**                                                                                 |
+| `getChatAssignment`     | ❌ **not exposed**                                                                                 |
 | `getCatalog`            | ✅ `getProducts`, `getProduct` — the paged product walk, not the interface method of the same name |
 | `getCollections`        | ✅ `getCatalog`                                                                                    |
 | `getOrderDetails`       | ❌ **not exposed**                                                                                 |
@@ -566,6 +569,7 @@ with zero OpenWA surface. Baileys-only; whatsapp-web.js has no community API at 
 | `productDelete`         | ❌ **not exposed**                                                                                 |
 | `productUpdate`         | ❌ **not exposed**                                                                                 |
 | `removeQuickReply`      | ❌ **not exposed**                                                                                 |
+| `unassignChat`          | ❌ **not exposed**                                                                                 |
 | `updateBussinesProfile` | ❌ **not exposed**                                                                                 |
 
 **Labels** (6)
@@ -609,6 +613,21 @@ with zero OpenWA surface. Baileys-only; whatsapp-web.js has no community API at 
 | `fetchStatus`                  | ❌ **not exposed**                                                                                                                                     |
 | `getUSyncDevices`              | ❌ **not exposed**                                                                                                                                     |
 | `onWhatsApp`                   | ✅ `getNumberId`, `checkNumberExists`, and the lookup a send to a phone number without a known LID makes first (`sendTextMessage` and the other sends) |
+
+**Usernames** (10)
+
+| Library method              | OpenWA exposure    |
+| --------------------------- | ------------------ |
+| `applySyncedOwnUsername`    | 🔩 plumbing        |
+| `checkUsernameAvailability` | ❌ **not exposed** |
+| `fetchUsernames`            | ❌ **not exposed** |
+| `getUsername`               | ❌ **not exposed** |
+| `learnUsernames`            | 🔩 plumbing        |
+| `removeUsername`            | ❌ **not exposed** |
+| `removeUsernameKey`         | ❌ **not exposed** |
+| `resolveUsername`           | ❌ **not exposed** |
+| `setUsername`               | ❌ **not exposed** |
+| `setUsernameKey`            | ❌ **not exposed** |
 
 **Profile, contacts & presence** (12)
 
@@ -818,12 +837,12 @@ invite-symbol counterpart), **message search** (wwjs `searchMessages`; Baileys h
 search — would be store-backed), **poll-vote read** (wwjs `getPollVotes`; Baileys inbound-only via
 `decryptPollVote`).
 
-### 29.5.4 Events inventory — all 34 Baileys + 31 wwjs events
+### 29.5.4 Events inventory — all 36 Baileys + 31 wwjs events
 
 OpenWA consumes events by normalizing them into `EngineEventCallbacks`; anything else is dropped.
 "Consumed" below means referenced by the adapter code.
 
-**Baileys (34):**
+**Baileys (36):**
 
 | Event                       | OpenWA                                              |     | Event                            | OpenWA                          |
 | --------------------------- | --------------------------------------------------- | --- | -------------------------------- | ------------------------------- |
@@ -844,6 +863,7 @@ OpenWA consumes events by normalizing them into `EngineEventCallbacks`; anything
 | `group.member-tag.update`   | ❌                                                  |     | `lid-mapping.update`             | ✅                              |
 | `call`                      | ✅                                                  |     | `presence.update`                | ✅                              |
 | `connection.update`         | ✅                                                  |     | `creds.update`                   | ✅                              |
+| `agent.update`              | ❌                                                  |     | `chat-assignment.update`         | ❌                              |
 
 **whatsapp-web.js (31):**
 
@@ -1090,19 +1110,18 @@ adapter sources — re-derive the same way when anything changes:
   library-limitations, 0 uncertain), spanning **26** methods.
 - Of the 199 ✅ cells, **10 wwjs cells carry an explicit patch dependency** (4 × 🔧² status send,
   1 × 🔧³ channel link preview, 1 × 🔧⁴ ready-sync, 3 × 🔧⁷ participant arity, 1 × 🔧⁹ group
-  description) and one baileys cell
-  does (1 × 🔧⁶ newsletter-create parse); the whole wwjs column additionally
+  description) and no baileys cell does; the whole wwjs column additionally
   depends on 🔧¹, and no row carries a row-level mark on both engines.
 - REST caller's view: **89** engine-neutral (87 + 2 store-backed status reads), **14** Baileys-only,
   **9** wwjs-only; `sendCatalog` (unavailable on both engines) is not exposed; three of the 89
   (`probeLiveness`, `getPhoneNumber`, `getPushName`) are ⚙️ internal and have no route.
-- Full engine inventory (29.5), split by the exposure legend rather than lumped: Baileys **165**
-  socket methods — 48 wired into interface methods, 5 internal wiring, 39 plumbing, **73 ❌ not
+- Full engine inventory (29.5), split by the exposure legend rather than lumped: Baileys **181**
+  socket methods — 48 wired into interface methods, 5 internal wiring, 41 plumbing, **87 ❌ not
   exposed** (incl. the whole 23-method community cluster); wwjs **81** Client methods — 41 wired,
   4 internal wiring, 1 class plumbing, **35 ❌ not exposed** (27 real capabilities + 8
   session/transport settings that are not WhatsApp capabilities). The backlog is the ❌ rows minus
   those 8 settings; 🔩 plumbing is correctly never exposed.
-- Events: Baileys **34** (18 consumed / 16 dropped), wwjs **31** (18 consumed / 13 dropped).
+- Events: Baileys **36** (18 consumed / 18 dropped), wwjs **31** (18 consumed / 13 dropped).
 - **0** capabilities in 29.5.3: every capability with first-class symbols on both libraries is
   either wired or classified with evidence. Some are Baileys-only despite typed whatsapp-web.js
   symbols: `createGroup`, whose injected evaluate reaches a page internal without `findImpl`;
@@ -1111,7 +1130,7 @@ adapter sources — re-derive the same way when anything changes:
   cannot repopulate; and `rejectCall`, whose `Call.reject()` resolves while the caller's phone
   keeps ringing (all in 29.6.2). Each answers 501 on wwjs. `.d.ts` presence is not capability, and
   only a live call distinguishes the two.
-- **14** install-time patches (10 whatsapp-web.js + 4 Baileys), all exact and self-disabling.
+- **13** install-time patches (10 whatsapp-web.js + 3 Baileys), all exact and self-disabling.
 - **0 phantom-support rows** — every `not-available` cell throws at the adapter boundary.
 - Remaining adapter-gaps (fixable in this repo, ranked): **#1** `getChannelMessages` (Baileys —
   fetch is one line, `BinaryNode`→`ChannelMessage` parser is the work); **#2** `subscribeToChannel`

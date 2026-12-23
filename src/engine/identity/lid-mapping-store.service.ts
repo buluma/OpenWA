@@ -65,6 +65,8 @@ export interface LidMappingStore {
    * Never rejects; resolves false when its write failed.
    */
   remember(lid: string, phone: string | null, sessionId?: string): Promise<boolean>;
+  /** The reported phone of each bare lid from the table alone; rejects when the table cannot be read. */
+  readPhonesForLids?(lids: string[]): Promise<Record<string, string | null>>;
   /** Keep a cached lookup for display without authorizing it or replacing a stored phone or negative. */
   rememberIfUnknown?(lid: string, phone: string, sessionId?: string): Promise<boolean>;
 }
@@ -256,14 +258,23 @@ export class LidMappingStoreService implements LidMappingStore, OnModuleInit {
     // that warms every miss with a findOne of its own, one per lid ahead of the batched query below.
     for (const lid of lids) out[lid] = this.unreported.has(lid) ? null : (this.lidToPhone.get(lid) ?? null);
     try {
-      for (const batch of chunk(lids)) {
-        const rows = await this.repo.find({ where: { lid: In(batch) } });
-        for (const lid of batch) out[lid] = null;
-        // The table WINS: a stale cached negative must not shadow a mapping another node persisted.
-        for (const row of rows) out[row.lid] = this.rowPhone(row.lid, row.phone, row.isReported);
-      }
+      await this.readPhonesForLids(lids, out);
     } catch {
       // The table may not exist yet (migration pending); the mirror is the best available answer.
+    }
+    return out;
+  }
+
+  /** Read only current table rows into `out`; rejects when the table cannot be read. */
+  async readPhonesForLids(
+    lids: string[],
+    out: Record<string, string | null> = {},
+  ): Promise<Record<string, string | null>> {
+    for (const batch of chunk(lids)) {
+      const rows = await this.repo.find({ where: { lid: In(batch) } });
+      for (const lid of batch) out[lid] = null;
+      // The table WINS: a stale cached negative must not shadow a mapping another node persisted.
+      for (const row of rows) out[row.lid] = this.rowPhone(row.lid, row.phone, row.isReported);
     }
     return out;
   }

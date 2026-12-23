@@ -26,6 +26,9 @@ export const BAILEYS_NON_CONTENT_TYPES: ReadonlySet<string> = new Set([
   'encEventResponseMessage',
   'secretEncryptedMessage',
   'encCommentMessage',
+  // A scheduled message still sealed. Baileys hands it over again under the same id, with its content, once WhatsApp
+  // sends the key; a stored placeholder would make that delivery a duplicate.
+  'conditionalRevealMessage',
 ]);
 
 const FAST_RATCHET_DISTRIBUTION = 'fastRatchetKeySenderKeyDistributionMessage';

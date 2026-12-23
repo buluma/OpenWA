@@ -302,11 +302,15 @@ export function mapSendRefusal(error: unknown): unknown {
 /** Baileys' message for a channel acknowledgement that carried an error: the Boom's status is WhatsApp's code. */
 const CHANNEL_CHANGE_REJECTED = 'Server rejected the message';
 
+/** What Baileys says, before writing anything, of a channel reaction that names no server id for the post. */
+const CHANNEL_REACTION_NEEDS_SERVER_ID = 'Channel reactions require the original server ID';
+
 /** The Boom Baileys raises when a socket closes, or is closed, under a pending call. */
 const CONNECTION_CLOSED = 428;
 
 /**
- * The failure of a channel message edit or delete. Since Baileys 7.1 one waits for WhatsApp's acknowledgement AFTER
+ * The failure of a channel message edit, delete or reaction. Since Baileys 7.1 an edit or a delete, and since 7.2.4 a
+ * reaction, waits for WhatsApp's acknowledgement AFTER
  * writing the change (`newsletterMutation`), so a connection that closed and an acknowledgement that never came prove
  * nothing either way. What the acknowledgement says is WhatsApp's verdict, and a refused change was not applied.
  * Baileys also turns a change away unwritten, with a 409 of its own, while an earlier change of the same message
@@ -320,6 +324,16 @@ export function mapChannelChangeFailure(error: unknown): unknown {
   if (status === 409 && !rejected) {
     return new EngineNotSentError(
       'An earlier change of this channel message is still waiting for WhatsApp to confirm it',
+    );
+  }
+  if (
+    status === 400 &&
+    typeof boom?.message === 'string' &&
+    boom.message.startsWith(CHANNEL_REACTION_NEEDS_SERVER_ID)
+  ) {
+    return new EngineNotSentError(
+      "The gateway does not hold this channel post's server id, which a reaction needs and WhatsApp sends with its " +
+        'acknowledgement of the post',
     );
   }
   const code = refusedStatusCode(error) ?? (rejected ? status : undefined);
@@ -1246,7 +1260,7 @@ export class BaileysMessaging {
         if (resolvedCacheKey !== numberIdCacheKey) this.forgetNumberId(resolvedCacheKey);
       }
       if (this.host.getSocketOrNull() !== sock) throw new EngineNotReadyError();
-      throw jid.endsWith('@newsletter') && ('edit' in content || 'delete' in content)
+      throw jid.endsWith('@newsletter') && ('edit' in content || 'delete' in content || 'react' in content)
         ? mapChannelChangeFailure(error)
         : mapSendRefusal(error);
     }

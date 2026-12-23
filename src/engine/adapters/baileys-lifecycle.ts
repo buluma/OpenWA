@@ -149,6 +149,9 @@ export function createProxyAgent(proxyUrl: string, connectTimeoutMs = PROXY_CONN
 /** How long a Signal key stays in memory in front of the key files: the default of Baileys' own cache. */
 const SIGNAL_KEY_CACHE_TTL_MS = 5 * 60_000;
 
+/** How long a scheduled message waits for its key: the default of Baileys' own cache, which is WhatsApp Web's. */
+const SCHEDULED_MESSAGE_TTL_MS = 30 * 24 * 60 * 60_000;
+
 /** The key cache as this module makes it: a Baileys CacheStore whose calls all answer at once. */
 export interface KeyCache extends CacheStore {
   readonly size: number;
@@ -338,6 +341,9 @@ export class BaileysLifecycle {
    */
   readonly groupMetadata = new GroupMetadataCache(groupMetadataCacheTtlMs());
 
+  /** The scheduled messages still sealed, kept across this session's sockets: a reconnect must not lose one. */
+  private readonly scheduledMessages = createKeyCache(SCHEDULED_MESSAGE_TTL_MS);
+
   constructor(private readonly host: BaileysLifecycleHost) {
     this.versionResolver = new BaileysVersionResolver({
       authDir: this.host.config.authDir || path.dirname(this.host.authPath),
@@ -447,7 +453,13 @@ export class BaileysLifecycle {
       }
     }
     const b = await this.loadLib();
-    const auth = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+    const pairs = this.host.config.lidMappingStore;
+    const auth = await useAtomicMultiFileAuthState(
+      this.host.authPath,
+      b,
+      this.host.logger,
+      pairs?.readPhonesForLids && (lids => pairs.readPhonesForLids!(lids)),
+    );
     const { state, saveCreds } = auth;
     const closeAuth = typeof auth.close === 'function' ? auth.close : undefined;
     if (closeAuth) this.authClosers.add(closeAuth);
@@ -557,6 +569,7 @@ export class BaileysLifecycle {
       // behavior. Note this only gates the on-connect presence: the typing / chat-state API still
       // sends per-chat presence for that call regardless.
       markOnlineOnConnect: process.env.BAILEYS_MARK_ONLINE_ON_CONNECT !== 'false',
+      scheduledMessageCache: this.scheduledMessages,
       // Baileys defaults this to `async () => undefined` (Defaults/index.js). Without a real
       // implementation, WhatsApp's message-retry protocol — triggered whenever a recipient's client
       // fails to decrypt on the first attempt — has nothing to resend, so the recipient is stuck on
@@ -1387,6 +1400,7 @@ export class BaileysLifecycle {
    * is incomplete), not be swallowed.
    */
   private async clearAuthState(): Promise<void> {
+    this.scheduledMessages.flushAll();
     await this.drainAuthStates();
     try {
       await fs.promises.rm(this.host.authPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
@@ -1467,7 +1481,7 @@ export class BaileysLifecycle {
     try {
       return await sock.requestPairingCode(phoneNumber);
     } catch (error) {
-      // While companion_hello was in flight, Baileys 7.2.0 set creds.me, which stops the patched QR rotation
+      // While companion_hello was in flight, Baileys 7.2.4 set creds.me, which stops the patched QR rotation
       // timer if it fires before the request rejects. End this registration socket so the reconnect starts a
       // fresh QR rotation instead of leaving a dead QR on screen.
       if (this.sock === sock && sock.ws.isOpen && !this.intentionalClose) {

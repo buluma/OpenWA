@@ -283,6 +283,11 @@ export class BaileysSessionStore {
   private messageOrder = 0;
   private readonly lidToPn: LruMap<string, string>;
   /**
+   * The part of {@link lidToPn} WhatsApp reported, by device-less lid: a pair that was only looked up is display data.
+   * An evicted one falls back to the persisted table, which keeps the same distinction.
+   */
+  private readonly reportedLidToPn: LruMap<string, string>;
+  /**
    * Per-chat disappearing-messages timer (seconds) learned from inbound messages (#473), the reliable
    * source for it: `Chat.ephemeralExpiration` (from `chats.*`/history sync) is empirically absent for a
    * long-standing timer after a reconnect (observed live: 0 of 159 cached chats carried it). Keyed by
@@ -349,6 +354,7 @@ export class BaileysSessionStore {
     this.storedPreviews = new LruMap(maxEntries);
     this.lastInbound = new LruMap(maxEntries);
     this.lidToPn = new LruMap(maxEntries);
+    this.reportedLidToPn = new LruMap(maxEntries);
     // Double-keyed (raw + neutral JID per chat), so it needs two slots per chat to cover the same span.
     this.ephemeralByChat = new LruMap(maxEntries * 2);
     this.timerSetAt = new LruMap(maxEntries * 2);
@@ -568,7 +574,8 @@ export class BaileysSessionStore {
       } else {
         this.ephemeralByChat.delete(key);
       }
-      if (setAt) this.timerSetAt.set(key, setAt);
+      // The time can come from a contact's message: one in the future must not outrank every later change.
+      if (setAt) this.timerSetAt.set(key, Math.min(setAt, Math.floor(Date.now() / 1000)));
       const twin = key === chatId ? undefined : this.chats.get(key);
       if (twin) this.chats.set(key, { ...twin, ephemeralExpiration: exp });
     }
@@ -606,12 +613,19 @@ export class BaileysSessionStore {
   /**
    * The update without its timer when it reports a setting older than the one applied for the chat: a history
    * record snapshotted before the timer changed can arrive after the change, also once the chat is deleted. An
-   * update that names no setting time is taken as before. A copy, so the library's event payload is untouched.
+   * update that names no setting time is taken as before, unless its timer is the one Baileys copied off the message
+   * it carries: {@link recordEphemeralFromMessage} takes that one from the message, whose own time says whether it is
+   * old. A copy, so the library's event payload is untouched.
    */
   private withoutStaleTimer(r: Partial<Chat>, lidIndex?: Map<string, string[]>): Partial<Chat> {
     const setAt = this.toUnixSeconds(r.ephemeralSettingTimestamp);
-    if (!r.id || !setAt || !Object.hasOwn(r, 'ephemeralExpiration')) return r;
-    if (![...this.timerKeys(r.id, lidIndex)].some(k => (this.timerSetAt.get(k) ?? 0) > setAt)) return r;
+    if (!r.id || !Object.hasOwn(r, 'ephemeralExpiration')) return r;
+    const stale = setAt
+      ? [...this.timerKeys(r.id, lidIndex)].some(k => (this.timerSetAt.get(k) ?? 0) > setAt)
+      : r.messages?.some(
+          ({ message }) => message && this.extractEphemeralDuration(message as WAMessage) === r.ephemeralExpiration,
+        );
+    if (!stale) return r;
     const kept = { ...r };
     delete kept.ephemeralExpiration;
     delete kept.ephemeralSettingTimestamp;
@@ -845,6 +859,7 @@ export class BaileysSessionStore {
 
   /** Write a learned lid->phone pair through to the persistent table (bare digits, fire-and-forget). */
   private persistLidMapping(lidJid: string, pnJid: string, isReported: boolean): void {
+    if (isReported) this.reportedLidToPn.set(`${userPart(lidJid)}@lid`, pnJid);
     if (isReported) void this.lidStore?.remember(userPart(lidJid), userPart(pnJid), this.sessionId);
     else void this.lidStore?.rememberIfUnknown?.(userPart(lidJid), userPart(pnJid), this.sessionId);
   }
@@ -1376,6 +1391,16 @@ export class BaileysSessionStore {
       (shared ? undefined : this.chats.get(this.chatKey(chatId)));
     const exp = chat?.ephemeralExpiration;
     return typeof exp === 'number' && exp > 0 ? exp : undefined;
+  }
+
+  /** The phone digits WhatsApp reported for a lid; unlike {@link resolvePhone}, a pair only looked up is null. */
+  resolveConfirmedPhone(id: string): string | null {
+    const parsed = parseWaId(id);
+    if (parsed.kind === 'user') return parsed.userPart;
+    if (parsed.kind !== 'lid') return null;
+    const lidJid = `${parsed.userPart}@lid`;
+    const pn = this.reportedLidToPn.get(lidJid);
+    return pn ? userPart(pn) : (this.lidStore?.resolveLid(lidJid) ?? null);
   }
 
   resolvePhone(id: string): string | null {

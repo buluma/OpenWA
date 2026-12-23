@@ -88,17 +88,57 @@ function decodeIdForType(type: string, encodedId: string): string {
   return encodedId;
 }
 
+/** Written once the pairs stored in a folder were checked; see {@link dropUnreportedPairs}. */
+const PAIRS_CHECKED_FILE = 'pairs-checked';
+const STORED_PAIR = /^lid-mapping-(\d+)(_reverse)?\.json$/;
+/** Before OpenWA's first build with Baileys 7.1.1, the first version that took a pair from a call offer. */
+const PAIRS_FROM_CALLS_SINCE = Date.parse('2026-12-08T00:00:00Z');
+
+/** The phone WhatsApp reported for each of these bare lids, or null; rejects when that cannot be read. */
+type PhonesForLids = (lids: string[]) => Promise<Record<string, string | null>>;
+
+/**
+ * Baileys 7.1.1 to 7.2.0 stored the phone and lid pair a call offer named without checking it (GHSA-gr39-hf76-ppfv), and
+ * Baileys answers from its store before it asks WhatsApp, so an upgrade alone would keep a forged pair in use. Once per
+ * folder, this deletes every pair written since then that WhatsApp did not report; Baileys asks for one of those again
+ * when it next needs it. A pair is only written when it changes, so an older file cannot hold a forged one.
+ */
+async function dropUnreportedPairs(folder: string, phonesForLids: PhonesForLids): Promise<void> {
+  const names = await fsp.readdir(folder);
+  if (names.includes(PAIRS_CHECKED_FILE)) return;
+  const pairs: Array<{ file: string; lid: string; phone: string }> = [];
+  for (const name of names) {
+    const [, user, reverse] = STORED_PAIR.exec(name) ?? [];
+    if (!user) continue;
+    const file = path.join(folder, name);
+    if ((await fsp.stat(file)).mtimeMs < PAIRS_FROM_CALLS_SINCE) continue;
+    // A file that cannot be read names no pair, and goes as an unreported one does.
+    const other = await fsp.readFile(file, 'utf-8').then(
+      raw => raw.replace(/\D/g, ''),
+      () => '',
+    );
+    pairs.push(reverse ? { file, lid: user, phone: other } : { file, lid: other, phone: user });
+  }
+  const phones = await phonesForLids([...new Set(pairs.map(pair => pair.lid))]);
+  for (const { file, lid, phone } of pairs) {
+    if (phones[lid] !== phone) await fsp.rm(file, { force: true });
+  }
+  await writeFileAtomic(path.join(folder, PAIRS_CHECKED_FILE), '');
+}
+
 /**
  * Baileys' multi-file auth state (same folder layout and file names as its useMultiFileAuthState,
  * so existing auth dirs load unchanged) with two differences: every write is atomic, and a
  * creds.json that exists but does not parse is moved aside with its key files to `corrupt-<ms>-<suffix>/`
  * and logged before a new link is started, instead of being silently replaced by a fresh identity. A creds.json
  * that cannot be read for another reason (EACCES, EIO) fails the connect rather than relinking.
+ * Given `phonesForLids`, a linked folder's stored pairs are checked once; see {@link dropUnreportedPairs}.
  */
 export async function useAtomicMultiFileAuthState(
   folder: string,
   lib: BaileysAuthLib,
   logger: Pick<ReturnType<typeof createLogger>, 'warn' | 'error'>,
+  phonesForLids?: PhonesForLids,
 ): Promise<{ state: AuthenticationState; saveCreds: () => Promise<void>; close: () => Promise<void> }> {
   const { BufferJSON, proto, initAuthCreds } = lib;
   // A backslash separates path parts on Windows, as a slash does everywhere.
@@ -191,6 +231,15 @@ export async function useAtomicMultiFileAuthState(
     );
     return initAuthCreds();
   });
+
+  if (creds.me && phonesForLids) {
+    await dropUnreportedPairs(folder, phonesForLids).catch(err =>
+      logger.warn('Could not check the stored phone and lid pairs; the next connect tries again', {
+        folder,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
 
   async function* iterateType(type: keyof SignalDataTypeMap): AsyncGenerator<{ id: string; filename: string }> {
     if (closed) return;

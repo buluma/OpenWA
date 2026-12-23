@@ -551,6 +551,11 @@ export class MessageController {
     status: 400,
     description: 'Session not active or invalid request',
   })
+  @ApiResponse({
+    status: 403,
+    description:
+      "On Baileys, WhatsApp refused the reaction to a channel post, which waits for WhatsApp's acknowledgement.",
+  })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({
@@ -558,6 +563,8 @@ export class MessageController {
     description:
       SEND_503 +
       ' ' +
+      "On Baileys, a reaction to a channel post waits for WhatsApp's acknowledgement and also answers 503 when none " +
+      "arrives, or when the gateway does not hold the post's server id (nothing was sent). " +
       'The whatsapp-web.js page connection died mid-request. The change may or may not have been applied; ' +
       'repeating the request is safe, since it converges on the same state.',
   })

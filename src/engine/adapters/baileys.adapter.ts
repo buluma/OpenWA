@@ -160,6 +160,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       toUnixSeconds,
       inboundLimiter: this.inboundLimiter,
       recordKeyLidMappings: key => this.sessionStore.recordKeyLidMappings(key),
+      resolveConfirmedPhone: jid => this.sessionStore.resolveConfirmedPhone(jid),
       recordMessage: (msg, type, order?: number) => this.sessionStore.recordMessage(msg, type, order),
       nextMessageOrder: () => this.sessionStore.nextMessageOrder(),
       recordMessageEdit: (chatId, messageId, text, type) =>
