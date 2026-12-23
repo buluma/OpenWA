@@ -325,6 +325,29 @@ describe('BaileysMessaging onWhatsApp send cache', () => {
 });
 
 describe('BaileysMessaging.forwardMessage strips messageContextInfo', () => {
+  it.each([
+    ['this version cannot read', { messageContextInfo: { messageSecret: Buffer.alloc(32, 3) } }],
+    [
+      'this version cannot read, in a disappearing chat',
+      { ephemeralMessage: { message: { messageContextInfo: { messageSecret: Buffer.alloc(32, 3) } } } },
+    ],
+    ['an earlier version stored for a group call', { call: { callKey: Buffer.from('CALL1') } }],
+  ])('refuses to forward a message %s, which holds nothing to send', async (_what, message) => {
+    const sock = makeFakeSock();
+    const stored = { key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'EMPTY-1' }, message };
+    const normalizeMessageContent = (content: WAMessage['message']) => content?.ephemeralMessage?.message ?? content;
+    const messaging = new BaileysMessaging({
+      ...makeHost(() => sock),
+      loadLib: () => Promise.resolve({ normalizeMessageContent } as never),
+      getStoredMessage: () => Promise.resolve(stored as unknown as WAMessage),
+    });
+
+    await expect(messaging.forwardMessage('628111@c.us', '628222@c.us', 'EMPTY-1')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(sock.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('strips top-level messageContextInfo (album association and messageSecret) without mutating the stored message', async () => {
     const sock = makeFakeSock();
     const albumPhoto = {

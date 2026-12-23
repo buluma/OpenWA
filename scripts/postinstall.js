@@ -31,7 +31,7 @@
  *      report what the page threw instead of `t: t`, gated the same way. It runs after the other
  *      two Client.js patchers (steps 2 and 5), so theirs still meet the tree they were written for.
  *  11. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
- *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh. Steps 11-13 are
+ *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh. Steps 11-14 are
  *      the Baileys patches. Every patcher runs whenever its script is present, whatever ENGINE_TYPE is set to.
  *  12. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza.
@@ -39,7 +39,9 @@
  *      retry and newsletter-create fixes, so their patchers are gone.
  *  13. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
  *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  14. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  14. `node scripts/patch-baileys-own-catalog.js --best-effort` when present, so the account's own
+ *      catalog is read from the API WhatsApp Web reads it from.
+ *  15. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
  *
  * Structured like scripts/patch-wwebjs-201832.js: pure planning + injectable spawn, so the spec
@@ -165,6 +167,15 @@ function planSteps(root, env = process.env) {
       name: 'Baileys event buffer merges (scripts/patch-baileys-event-buffer.js --best-effort)',
       command: process.execPath,
       args: [baileysEventBufferPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env },
+    });
+  }
+  const baileysOwnCatalogPatcher = path.join(root, 'scripts', 'patch-baileys-own-catalog.js');
+  if (fs.existsSync(baileysOwnCatalogPatcher)) {
+    steps.push({
+      name: 'Baileys own catalog reads (scripts/patch-baileys-own-catalog.js --best-effort)',
+      command: process.execPath,
+      args: [baileysOwnCatalogPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env },
     });
   }

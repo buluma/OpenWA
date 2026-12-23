@@ -125,6 +125,7 @@ jest.mock('qrcode', () => {
 // The auth store takes the loaded library as an argument; route it through the library mock's
 // useMultiFileAuthState so the tests below keep controlling the auth state in one place.
 jest.mock('./baileys-auth-store', () => ({
+  ...jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store'),
   useAtomicMultiFileAuthState: jest.fn((folder: string): unknown =>
     jest
       .requireMock<{ useMultiFileAuthState: (f: string) => unknown }>('@whiskeysockets/baileys')
@@ -4617,13 +4618,27 @@ describe('BaileysAdapter inbound fan-out', () => {
     it.each<[string, Record<string, unknown>]>([
       ['a call log', { callLogMesssage: { isVideo: false, callOutcome: 1, durationSecs: 12 } }],
       ['a bare messageContextInfo', { messageContextInfo: { messageSecret: 'cw==' } }],
-    ])('emits and stores %s as unknown', async (_label, message) => {
-      const { onMessage } = await fireLive('UNK1', message);
+    ])('emits and stores %s as unknown, and logs what it holds', async (_label, message) => {
+      const { onMessage, debug } = await fireLive('UNK1', message);
+      expect(debug).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ action: 'baileys_keep_unmapped', msgId: 'UNK1', keys: Object.keys(message) }),
+      );
       expect(onMessage).toHaveBeenCalledTimes(1);
       // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
       expect((onMessage.mock.calls[0][0] as { type: string }).type).toBe('unknown');
       expect(fakeStore.put).toHaveBeenCalledTimes(1);
     });
+
+    it.each(['spoilerMessage', 'groupMentionedMessage', 'questionMessage'])(
+      'emits %s as the text it holds',
+      async name => {
+        const { onMessage } = await fireLive('WRAP1', { [name]: { message: { conversation: 'inside' } } });
+        expect(onMessage).toHaveBeenCalledTimes(1);
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+        expect(onMessage.mock.calls[0][0]).toMatchObject({ id: 'WRAP1', type: 'text', body: 'inside' });
+      },
+    );
 
     it('emits a real message that arrives bundled with a sender-key distribution', async () => {
       const { onMessage } = await fireLive('SKDM_TEXT', {
@@ -4670,6 +4685,29 @@ describe('BaileysAdapter inbound fan-out', () => {
 
     // Baileys hands a scheduled message over sealed when it arrives, and again under the same id with its text once
     // WhatsApp releases the key. A stored placeholder would make the second one a repeat delivery.
+    it('counts a scheduled message as unread when its text comes, not when it arrives sealed', async () => {
+      const revealing = jest.fn((id: string) => id === 'SCHED2');
+      const adapter = newAdapter();
+      const lifecycle = (adapter as unknown as { lifecycle: { scheduledMessages: { revealing: typeof revealing } } })
+        .lifecycle;
+      lifecycle.scheduledMessages.revealing = revealing;
+      await adapter.initialize({});
+      fakeSock.fire('connection.update', { connection: 'open' });
+      const chat = '628222@s.whatsapp.net';
+      const update = (id: string) => [
+        {
+          id: chat,
+          conversationTimestamp: 1700003600,
+          messages: [{ message: { key: { remoteJid: chat, fromMe: false, id }, message: { conversation: 'hi' } } }],
+        },
+      ];
+
+      fakeSock.fire('chats.update', update('OTHER'));
+      expect((await adapter.getChats())[0]?.unreadCount ?? 0).toBe(0);
+      fakeSock.fire('chats.update', update('SCHED2'));
+      expect((await adapter.getChats())[0]?.unreadCount).toBe(1);
+    });
+
     it('waits for the text of a scheduled message instead of storing it sealed', async () => {
       const { onMessage } = await fireLive('SCHED1', {
         conditionalRevealMessage: { revealKeyId: 'rk1', encIv: 'aXY=', encPayload: 'cGF5bG9hZA==' },
@@ -4816,6 +4854,23 @@ describe('BaileysAdapter media sends', () => {
       BadRequestException,
     );
     expect(fakeSock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'the last part of its URL',
+      { data: 'https://cdn.example/blobs/a1/Invoice%20December.pdf?x=1' },
+      'Invoice December.pdf',
+    ],
+    ['the name given', { data: 'https://cdn.example/a1.pdf', filename: 'Invoice.pdf' }, 'Invoice.pdf'],
+    ['file, for a URL without a name', { data: 'https://cdn.example/a1/' }, 'file'],
+    ['file, for bytes', { data: Buffer.from([1]) }, 'file'],
+  ])('names a document after %s', async (_what, media, fileName) => {
+    (loadRemoteMediaBuffer as jest.Mock).mockResolvedValue({ data: Buffer.from([9]), mimetype: 'application/pdf' });
+    const adapter = await ready();
+    await adapter.sendDocumentMessage('628111@s.whatsapp.net', { mimetype: 'application/pdf', ...media });
+    const [, content] = fakeSock.sendMessage.mock.calls[0] as [string, Record<string, unknown>];
+    expect(content.fileName).toBe(fileName);
   });
 
   it('sendImageMessage sends a Buffer image with caption + mimetype', async () => {
@@ -10462,6 +10517,18 @@ describe('BaileysAdapter catalog (#905)', () => {
     expect(products[0]).not.toHaveProperty('price');
     expect(products[0]).not.toHaveProperty('priceFormatted');
     expect(JSON.parse(JSON.stringify(products[0]))).not.toHaveProperty('price');
+  });
+
+  // Baileys reads a catalog item without a price as 0 with no currency, and one without an image as ''.
+  it('getProducts omits the price and the image a product does not have', async () => {
+    const adapter = await ready();
+    const bare = baileysProduct({ price: 0, currency: '', imageUrls: { requested: '', original: '' } });
+    fakeSock.getCatalog.mockResolvedValue({ products: [bare], nextPageCursor: undefined });
+
+    const { products } = await adapter.getProducts({ page: 1, limit: 10 });
+
+    for (const key of ['price', 'priceFormatted', 'currency']) expect(products[0]).not.toHaveProperty(key);
+    expect(products[0].imageUrl).toBeUndefined();
   });
 
   // The <currency> child is read the same way, so an item without one arrives with currency undefined.

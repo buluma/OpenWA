@@ -5,7 +5,7 @@ Three-way comparison of every capability: the **Baileys library** (`@whiskeysock
 its adapter layer and REST API — including which "supported" cells only work because OpenWA patches
 the installed library. Coverage is total: all 113 `IWhatsAppEngine` methods (29.4), **all 181
 Baileys + 81 whatsapp-web.js library methods** (29.5), all 36 + 31 library events (29.5.4), and all
-13 install-time patches (29.3). If it exists upstream or in OpenWA, it has a row here.
+14 install-time patches (29.3). If it exists upstream or in OpenWA, it has a row here.
 
 ## 29.1 How to read this matrix
 
@@ -51,7 +51,7 @@ flowchart LR
         SVC --> STORE["OpenWA-side stores"]
     end
     WA --> WLIB["whatsapp-web.js 1.34.7<br/>+ 10 OpenWA patches"]
-    BA --> BLIB["@whiskeysockets/baileys 7.2.4<br/>+ 3 OpenWA patches"]
+    BA --> BLIB["@whiskeysockets/baileys 7.2.4<br/>+ 4 OpenWA patches"]
     WLIB --> WEB["WhatsApp Web<br/>headless Chromium"]
     BLIB --> WAS["WhatsApp servers<br/>browser-free socket"]
     WA -.->|"not-available"| E["EngineNotSupportedError<br/>HTTP 501"]
@@ -128,7 +128,7 @@ wrong interface method. Those three remain reader-verified.
 
 ## 29.3 Install-time patches OpenWA applies to the libraries
 
-OpenWA ships thirteen exact, self-disabling source transforms over the installed engines. Each runs at
+OpenWA ships fourteen exact, self-disabling source transforms over the installed engines. Each runs at
 `bun install` (`scripts/postinstall.js`) and again in the Docker production stage. A recognized repaired
 source shape makes the patcher a no-op. Every image transform fails on an unknown shape. The Puppeteer
 compatibility transform also fails a source install; the other transforms run with `--best-effort` there.
@@ -143,7 +143,7 @@ it is missing as it starts (`src/engine/adapters/engine-patch-status.ts`; 🔧¹
 check described below). The report is diagnostic, not preventive: startup continues, so a session
 reaching READY is not evidence that every patch landed. See docs/12 for the operator procedure.
 
-### 29.3.1 The thirteen patches
+### 29.3.1 The fourteen patches
 
 | #    | Patcher                                                    | Library target                       | What it repairs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Stand-down predicate                                                                                                                                                                                                                                                                                                                                                  |
 | ---- | ---------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -161,12 +161,13 @@ reaching READY is not evidence that every patch landed. See docs/12 for the oper
 
 | 🔧¹⁵ | `scripts/patch-baileys-status-ack.js` | Baileys `lib/Socket/messages-recv.js` | Acknowledges top-level status stanzas and delivers decodable status messages. Since 7.0.1 the library registers a `CB:status` handler of its own (in 7.2.4 a `handleStatus` wrapper that nacks other JIDs and hands the rest to `handleMessage`) that answers a decrypted status with a receipt and no ack; this patch replaces that wrapper and registration and ends every outcome in one plain ack. | Refuses an unknown source shape or a changed upstream registration. |
 
-| 🔧¹⁸ | `scripts/patch-baileys-event-buffer.js` | Baileys `lib/Utils/event-buffer.js` | While its event buffer is on (from a linked account's connect until the offline marker or 30 seconds, and around every node the socket processes), Baileys folds what is emitted into one batch per flush, and three of its merges lose data. `groups.update` keeps only the first update of a group, so a second change in the window and a change after a `groupFetchAllParticipating` snapshot never produce `group.update`. `messaging-history.set` drops `lidPnMappings`, so a sync emitted while buffering loses its lid to phone pairs. `messages.update` merges with `Object.assign`, so of several answers to one event only the last reaches `event.response`. The patch keeps the updates of a group as an ordered list, concatenates the pairs and concatenates the RSVPs of a message; every other field keeps the library's merge. | Exact shape, five sites all or nothing; refuses an unknown shape. Stands down on a library that carries all three fixes (a `groups.update` case without the first-wins guard, and a buffer that handles `lidPnMappings` and `eventResponses`); one that carries only some of them is refused, the signal to retire that part. |
+| 🔧¹⁸ | `scripts/patch-baileys-event-buffer.js` | Baileys `lib/Utils/event-buffer.js` | While its event buffer is on (from a linked account's connect until the offline marker or 30 seconds, and around every node the socket processes), Baileys folds what is emitted into one batch per flush, and some of its merges lose data. `groups.update` keeps only the first update of a group, so a second change in the window and a change after a `groupFetchAllParticipating` snapshot never produce `group.update`. `messaging-history.set` drops `lidPnMappings`, so a sync emitted while buffering loses its lid to phone pairs. `messages.update` merges with `Object.assign`, so of several answers to one event only the last reaches `event.response`, and an answer in the same window as its event is folded into the event and reaches nothing. The patch keeps the updates of a group as an ordered list, concatenates the pairs concatenates the RSVPs of a message and keeps an update that carries RSVPs apart from its event; every other field keeps the library's merge. | Exact shape in two parts, five sites and two, each all or nothing; refuses an unknown shape. Stands down on a library that carries the first three fixes (a `groups.update` case without the first-wins guard, and a buffer that handles `lidPnMappings` and `eventResponses`); one that carries only some of them is refused, the signal to retire that part. |
+| 🔧¹⁹ | `scripts/patch-baileys-own-catalog.js` | Baileys `lib/Socket/business-graphql.js`, `lib/Socket/business.js` | Baileys 7.2.4 asks for a catalog over the `w:mex` channel, which WhatsApp refuses for the account's own one (`GraphQL server error: Bad Request`), and the older `w:biz:catalog` query is no longer answered. `getCatalog` and `getCollections` of the account itself now send the queries WhatsApp Web sends to Facebook's GraphQL API, with the access token the library already asks for to change a catalog. A read of another business is unchanged. The upstream repair (WhiskeySockets/Baileys#3257) is not in a release yet. | Exact shape, three sites in two files; refuses an unknown shape before anything is written. |
 
 ### 29.3.2 Which matrix rows depend on which patch
 
 This is the patch visibility the matrix cells refer to. Every patch is engine-specific (10 on wwjs,
-3 on Baileys), and **no row carries a row-level patch mark on both engines**. The column-wide
+4 on Baileys), and **no row carries a row-level patch mark on both engines**. The column-wide
 patch is a separate matter: 🔧¹ underwrites every wwjs cell, so in that sense every row depends on a
 patch on the wwjs side. "Patch-dependent" below means a patch
 this row needs specifically, which is usually marked in the row and, for the two that cover a whole
@@ -183,6 +184,7 @@ class of rows (🔧⁸ and 🔧¹⁰), stated in the table instead.
 | 🔧⁸ block/unblock           | `blockContact`, `unblockContact` on **wwjs**. Without it both answer an opaque `500` on every id, so the capability is dead rather than degraded; the blocklist read still works, which makes the failure look one-sided.                                                                                                                                                                                                                                                                                                                                |
 | 🔧¹⁰ media send repair      | Every **wwjs** media send built by `processMediaData`: `sendImageMessage`, `sendVideoMessage`, `sendAudioMessage` (voice notes included, through `ptt`), `sendDocumentMessage` and the media status posts. A sticker is built by `processStickerData`, which returns a new object rather than the media model. On the WhatsApp Web builds from 2026-09-17 the library's own id is clobbered by the media model and every such send answers a bare `500`, while text sends keep working. Not row-marked: it covers a whole class of rows rather than one. |
 | 🔧¹¹ send error capture     | No row. Every **wwjs** send that fails in the page reports what the page threw instead of `t: t`, but no cell's outcome depends on it: a send that works without the patch works the same way with it.                                                                                                                                                                                                                                                                                                                                                   |
+| 🔧¹⁹ own catalog            | `getCatalog`, `getProducts`, `getProduct` and `sendProduct` on **baileys**: without it every one of them answers `403`. Not row-marked; recorded here.                                                                                                                                                                                                                                                                                                                                                                                                   |
 | 🔧¹² pairing guards         | No row. Baileys linking by QR or pairing code: once a pairing code was requested (`creds.me` set) the QR timer stops, so running out of refs no longer ends that socket (as it still does upstream in 7.2.4). A new `pair-device` clears any prior timer, and a closed socket skips `companion_reg_refresh` secret rotation.                                                                                                                                                                                                                             |
 
 Rows that are ✅ on **both** engines where one side is patch-dependent: `initialize` (🔧⁴ wwjs),
@@ -1093,6 +1095,10 @@ adapter boundary — none silently stubs.
   a revoke while the send still resolves, so sending it would report a deletion that never happened.
   When the group's member list shows no row the gateway can identify as the account, admin status is
   unknown and the revoke is still sent.
+- **Scheduled messages (baileys).** WhatsApp delivers a message a contact scheduled ahead of time, sealed, and sends
+  its key at the scheduled time. The gateway reports the message then, with its content, and counts it as unread. The
+  sealed copy waits in the session's auth folder (`scheduled-messages/`) for up to 30 days, so a restart in between
+  does not lose it.
 - **Group sends (baileys) reuse the group's participant list.** Rather than query it for every
   message, the adapter keeps each group's list for `BAILEYS_GROUP_METADATA_CACHE_TTL_MS` (default 5
   minutes; `0` queries for every send). A membership or settings event for the group, a refresh of
@@ -1130,7 +1136,7 @@ adapter sources — re-derive the same way when anything changes:
   cannot repopulate; and `rejectCall`, whose `Call.reject()` resolves while the caller's phone
   keeps ringing (all in 29.6.2). Each answers 501 on wwjs. `.d.ts` presence is not capability, and
   only a live call distinguishes the two.
-- **13** install-time patches (10 whatsapp-web.js + 3 Baileys), all exact and self-disabling.
+- **14** install-time patches (10 whatsapp-web.js + 4 Baileys), all exact and self-disabling.
 - **0 phantom-support rows** — every `not-available` cell throws at the adapter boundary.
 - Remaining adapter-gaps (fixable in this repo, ranked): **#1** `getChannelMessages` (Baileys —
   fetch is one line, `BinaryNode`→`ChannelMessage` parser is the work); **#2** `subscribeToChannel`

@@ -11,11 +11,13 @@ const {
   applyEventBufferPatch,
   isApplied,
   SITES,
+  ANSWER_SITES,
   GROUPS_FIND,
   HISTORY_FIND,
   HISTORY_EMIT_FIND,
   RSVP_FIND,
   MARKER,
+  ANSWER_MARKER,
 } = require('./patch-baileys-event-buffer');
 
 /**
@@ -28,7 +30,8 @@ const {
 const BUFFER = path.join('lib', 'Utils', 'event-buffer.js');
 const INSTALLED = path.join(__dirname, '..', 'node_modules', '@whiskeysockets', 'baileys', BUFFER);
 
-const shape = () => `'use strict';\n${SITES.map(([, find]) => find).join('\n')}\n`;
+const ALL_SITES = [...SITES, ...ANSWER_SITES];
+const shape = () => `'use strict';\n${ALL_SITES.map(([, find]) => find).join('\n')}\n`;
 
 function fakeBaileys(t, source = shape()) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'baileys-event-buffer-'));
@@ -46,7 +49,8 @@ test('patched: every site rewritten once and marked once', t => {
   assert.equal(applyEventBufferPatch(dir).skipped, undefined);
   const patched = fs.readFileSync(file, 'utf8');
   assert.equal(count(patched, MARKER), 1);
-  for (const [label, find, replace] of SITES) {
+  assert.equal(count(patched, ANSWER_MARKER), 1);
+  for (const [label, , replace] of ALL_SITES) {
     assert.equal(count(patched, replace), 1, label);
   }
   assert.equal(count(patched, 'if (!data.groupUpdates[id])'), 0);
@@ -61,7 +65,7 @@ test('idempotent: a second run stands down', t => {
   assert.equal(fs.readFileSync(file, 'utf8'), once);
 });
 
-for (const [label, find] of SITES) {
+for (const [label, find] of ALL_SITES) {
   test(`refuses an unknown shape instead of shipping unpatched: no ${label}`, t => {
     const source = shape().replace(find, '// reshaped');
     const { dir, file } = fakeBaileys(t, source);
@@ -78,7 +82,7 @@ test('refuses a site that appears twice, writing nothing', t => {
   assert.equal(fs.readFileSync(file, 'utf8'), source);
 });
 
-/** A buffer that keeps all three itself, written differently from this patch. */
+/** A buffer that keeps every one of them itself, written differently from this patch. */
 const UPSTREAM = `        case 'groups.update':
             for (const update of eventData) {
                 data.groupUpdates.push(update);
@@ -86,13 +90,16 @@ const UPSTREAM = `        case 'groups.update':
             break;
     map['messaging-history.set'] = { lidPnMappings: data.historySets.lidPnMappings };
     msgUpdate.update.eventResponses = mergeEventResponses(msgUpdate.update, update);
+    if (existing && !('eventResponses' in update)) Object.assign(existing, update);
 `;
 
 test('stands down on a library that keeps every event itself, writing nothing and saying so', t => {
   const { dir, file } = fakeBaileys(t, UPSTREAM);
   assert.deepEqual(applyEventBufferPatch(dir), {
     skipped: true,
-    reason: 'the library already keeps every buffered group update, history pair and RSVP',
+    reason:
+      'the library already keeps every buffered group update, history pair and RSVP; ' +
+      'the library already keeps an RSVP apart from its event',
   });
   assert.equal(fs.readFileSync(file, 'utf8'), UPSTREAM);
   assert.equal(isApplied(dir), true);
@@ -127,11 +134,28 @@ test('a missing file is an error, and an unreadable tree reads as applied', t =>
   assert.equal(isApplied(dir), true);
 });
 
+test('a buffer patched before the RSVP part existed gets that part alone', t => {
+  let source = shape();
+  for (const [, find, replace] of SITES) source = source.replace(find, () => replace);
+  const { dir, file } = fakeBaileys(t, source);
+  assert.equal(isApplied(dir), false);
+  assert.deepEqual(applyEventBufferPatch(dir), { note: 'the event buffer keeps an RSVP apart from its event' });
+  const patched = fs.readFileSync(file, 'utf8');
+  assert.equal(count(patched, MARKER), 1);
+  assert.equal(count(patched, ANSWER_MARKER), 1);
+  assert.equal(isApplied(dir), true);
+});
+
 /** The installed buffer as the library ships it: postinstall may already have patched it. */
 function pristineInstalled() {
   let source = fs.readFileSync(INSTALLED, 'utf8');
-  if (source.includes(MARKER)) {
-    for (const [, find, replace] of SITES) source = source.replace(replace, () => find);
+  for (const [marker, sites] of [
+    [MARKER, SITES],
+    [ANSWER_MARKER, ANSWER_SITES],
+  ]) {
+    if (source.includes(marker)) {
+      for (const [, find, replace] of sites) source = source.replace(replace, () => find);
+    }
   }
   return source;
 }
@@ -230,6 +254,20 @@ const SCENARIOS = [
         .map(({ update }) => [update.status, update.eventResponses.map(r => r.eventResponseMessageKey.id)]),
     pristine: [[3, ['RSVP3']]],
     patched: [[3, ['RSVP1', 'RSVP2', 'RSVP3']]],
+  },
+  {
+    label: 'the answers around their event',
+    emits: [
+      ['messages.update', rsvp('RSVP1')],
+      ['messages.upsert', { messages: [{ key: eventKey, message: { eventMessage: { name: 'Party' } } }], type: 'append' }],
+      ['messages.update', rsvp('RSVP2')],
+    ],
+    read: seen =>
+      (seen['messages.update'] ?? [])
+        .flat()
+        .flatMap(({ update }) => update.eventResponses.map(r => r.eventResponseMessageKey.id)),
+    pristine: [],
+    patched: ['RSVP1', 'RSVP2'],
   },
 ];
 
