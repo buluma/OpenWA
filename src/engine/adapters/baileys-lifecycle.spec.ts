@@ -8,6 +8,7 @@ jest.mock('@whiskeysockets/baileys', () => ({
 jest.mock('./baileys-auth-store', () => {
   const actual = jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store');
   return {
+    ...actual,
     useAtomicMultiFileAuthState: jest.fn().mockRejectedValue(new Error('stop after auth load')),
     drainAuthFolder: jest.fn((folder: string) => actual.drainAuthFolder(folder)),
   };

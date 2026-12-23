@@ -125,6 +125,7 @@ jest.mock('qrcode', () => {
 // The auth store takes the loaded library as an argument; route it through the library mock's
 // useMultiFileAuthState so the tests below keep controlling the auth state in one place.
 jest.mock('./baileys-auth-store', () => ({
+  ...jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store'),
   useAtomicMultiFileAuthState: jest.fn((folder: string): unknown =>
     jest
       .requireMock<{ useMultiFileAuthState: (f: string) => unknown }>('@whiskeysockets/baileys')
@@ -4684,6 +4685,29 @@ describe('BaileysAdapter inbound fan-out', () => {
 
     // Baileys hands a scheduled message over sealed when it arrives, and again under the same id with its text once
     // WhatsApp releases the key. A stored placeholder would make the second one a repeat delivery.
+    it('counts a scheduled message as unread when its text comes, not when it arrives sealed', async () => {
+      const revealing = jest.fn((id: string) => id === 'SCHED2');
+      const adapter = newAdapter();
+      const lifecycle = (adapter as unknown as { lifecycle: { scheduledMessages: { revealing: typeof revealing } } })
+        .lifecycle;
+      lifecycle.scheduledMessages.revealing = revealing;
+      await adapter.initialize({});
+      fakeSock.fire('connection.update', { connection: 'open' });
+      const chat = '628222@s.whatsapp.net';
+      const update = (id: string) => [
+        {
+          id: chat,
+          conversationTimestamp: 1700003600,
+          messages: [{ message: { key: { remoteJid: chat, fromMe: false, id }, message: { conversation: 'hi' } } }],
+        },
+      ];
+
+      fakeSock.fire('chats.update', update('OTHER'));
+      expect((await adapter.getChats())[0]?.unreadCount ?? 0).toBe(0);
+      fakeSock.fire('chats.update', update('SCHED2'));
+      expect((await adapter.getChats())[0]?.unreadCount).toBe(1);
+    });
+
     it('waits for the text of a scheduled message instead of storing it sealed', async () => {
       const { onMessage } = await fireLive('SCHED1', {
         conditionalRevealMessage: { revealKeyId: 'rk1', encIv: 'aXY=', encPayload: 'cGF5bG9hZA==' },

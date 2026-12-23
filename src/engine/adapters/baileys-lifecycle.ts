@@ -8,14 +8,19 @@ import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { type Dispatcher } from 'undici';
 import type * as BaileysLib from '@whiskeysockets/baileys';
-import type { CacheStore, WASocket } from '@whiskeysockets/baileys';
+import type { CacheStore, Chat, WASocket } from '@whiskeysockets/baileys';
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger.js';
 import { EngineEventCallbacks, EngineStatus } from '../interfaces/whatsapp-engine.interface';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { createProxyDispatcher, hasUnauthenticatableSocks4Credentials } from '../../common/security/proxy-dispatcher';
 import { type createLogger } from '../../common/services/logger.service';
 import { BaileysAdapterConfig } from '../types/baileys.types';
-import { drainAuthFolder, useAtomicMultiFileAuthState } from './baileys-auth-store';
+import {
+  createScheduledMessageCache,
+  drainAuthFolder,
+  useAtomicMultiFileAuthState,
+  type ScheduledMessageCache,
+} from './baileys-auth-store';
 import { createBaileysLogger } from './baileys-logger';
 import { GroupMetadataCache, groupMetadataCacheTtlMs } from './baileys-group-metadata-cache';
 import { BaileysVersionResolver } from './baileys-version-resolver';
@@ -148,9 +153,6 @@ export function createProxyAgent(proxyUrl: string, connectTimeoutMs = PROXY_CONN
 
 /** How long a Signal key stays in memory in front of the key files: the default of Baileys' own cache. */
 const SIGNAL_KEY_CACHE_TTL_MS = 5 * 60_000;
-
-/** How long a scheduled message waits for its key: the default of Baileys' own cache, which is WhatsApp Web's. */
-const SCHEDULED_MESSAGE_TTL_MS = 30 * 24 * 60 * 60_000;
 
 /** The key cache as this module makes it: a Baileys CacheStore whose calls all answer at once. */
 export interface KeyCache extends CacheStore {
@@ -341,10 +343,11 @@ export class BaileysLifecycle {
    */
   readonly groupMetadata = new GroupMetadataCache(groupMetadataCacheTtlMs());
 
-  /** The scheduled messages still sealed, kept across this session's sockets: a reconnect must not lose one. */
-  private readonly scheduledMessages = createKeyCache(SCHEDULED_MESSAGE_TTL_MS);
+  /** The scheduled messages still sealed. */
+  private readonly scheduledMessages: ScheduledMessageCache;
 
   constructor(private readonly host: BaileysLifecycleHost) {
+    this.scheduledMessages = createScheduledMessageCache(this.host.authPath, this.host.logger);
     this.versionResolver = new BaileysVersionResolver({
       authDir: this.host.config.authDir || path.dirname(this.host.authPath),
       sessionId: this.host.config.sessionId,
@@ -695,7 +698,7 @@ export class BaileysLifecycle {
       // session's own read into, and upsertChats never sees it, so it ends the wait for that replay here.
       this.host.upsertChats(
         (updates ?? []).flatMap(update => {
-          const kept = withoutNonContentMessage(update, this.loadedLib);
+          const kept = withoutNonContentMessage(this.withRevealedCount(update), this.loadedLib);
           if (update.id && Object.hasOwn(update, 'unreadCount') && !(kept && Object.hasOwn(kept, 'unreadCount'))) {
             this.host.endReadEcho?.(update.id);
           }
@@ -1392,6 +1395,16 @@ export class BaileysLifecycle {
   }
 
   /**
+   * The update of a scheduled message whose content just came, counting it as the unread message it is. Baileys counted
+   * it when it came sealed, and that count was taken out with the placeholder. A count the update carries stands.
+   */
+  private withRevealedCount(update: Partial<Chat>): Partial<Chat> {
+    const id = update.messages?.[0]?.message?.key?.id;
+    if (!id || Object.hasOwn(update, 'unreadCount') || !this.scheduledMessages.revealing(id)) return update;
+    return { ...update, unreadCount: 1 };
+  }
+
+  /**
    * Delete this session's on-disk multi-file auth state (`authDir/sessionId`). Required after a terminal
    * logout: Baileys would otherwise reload the now-invalid creds on the next connect() and retry them
    * instead of emitting a fresh QR, leaving re-linking stuck. `force` makes a missing dir a no-op.
@@ -1400,7 +1413,6 @@ export class BaileysLifecycle {
    * is incomplete), not be swallowed.
    */
   private async clearAuthState(): Promise<void> {
-    this.scheduledMessages.flushAll();
     await this.drainAuthStates();
     try {
       await fs.promises.rm(this.host.authPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
