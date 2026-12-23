@@ -120,6 +120,12 @@ describe('Baileys 7.1 unanswered queries and channel acknowledgements', () => {
       EngineNotSentError,
       true,
     ],
+    [
+      'a reaction to a post whose server id the gateway does not hold',
+      new Boom('Channel reactions require the original server ID (server_id). Wait for the ACK', { statusCode: 400 }),
+      EngineNotSentError,
+      true,
+    ],
     ['an acknowledgement refusing it', rejected(479), EngineRefusedError, true],
     ['an acknowledgement refusing it with a 409 of WhatsApp', rejected(409), EngineRefusedError, true],
     ['an acknowledgement with an error code that is not a number', rejected(502), EngineRefusedError, true],

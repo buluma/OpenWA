@@ -981,7 +981,8 @@ src/database/migrations/           # data connection (pluggable)
 ├── 1791300000000-BackfillLegacyMessageTypes.ts   # converts raw wwebjs message types to the neutral vocabulary, once
 ├── 1791400000000-AddLidMappingReportSource.ts   # distinguishes mapping reports from cached display data
 ├── 1791700000000-AddChatStateDeletedAt.ts      # chat_states.deletedAt: when WhatsApp deleted the chat (epoch ms)
-└── 1791900000000-AddHighVolumeQueryIndexes.ts   # composite and retention indexes across messages, webhook_delivery_failures, message_batches, and integration_delivery_failures
+├── 1791900000000-AddHighVolumeQueryIndexes.ts   # composite and retention indexes across messages, webhook_delivery_failures, message_batches, and integration_delivery_failures
+└── 1793400000000-DropUnreportedLidMappings.ts   # drops lid pairs only looked up since Baileys 7.1.1, once
 ```
 
 > [!NOTE]

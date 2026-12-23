@@ -30,18 +30,16 @@
  *  10. `node scripts/patch-wwebjs-send-error.js --best-effort` when present, making a failed send
  *      report what the page threw instead of `t: t`, gated the same way. It runs after the other
  *      two Client.js patchers (steps 2 and 5), so theirs still meet the tree they were written for.
- *  11. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
- *      newsletter-create parse fix. Steps 11-14 are the Baileys patches. Every patcher runs whenever
- *      its script is present, whatever ENGINE_TYPE is set to.
- *  12. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
- *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh.
- *  13. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
+ *  11. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
+ *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh. Steps 11-13 are
+ *      the Baileys patches. Every patcher runs whenever its script is present, whatever ENGINE_TYPE is set to.
+ *  12. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza.
- *      Baileys 7.2.0 carries the media stream, media AbortSignal, app-state resync and CIPHERTEXT
- *      retry fixes, so their patchers are gone.
- *  14. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *      Baileys 7.2.4 carries the media stream, media AbortSignal, app-state resync, CIPHERTEXT
+ *      retry and newsletter-create fixes, so their patchers are gone.
+ *  13. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
  *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  15. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  14. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
  *
  * Structured like scripts/patch-wwebjs-201832.js: pure planning + injectable spawn, so the spec
@@ -145,15 +143,6 @@ function planSteps(root, env = process.env) {
       name: 'whatsapp-web.js send error capture (scripts/patch-wwebjs-send-error.js --best-effort)',
       command: process.execPath,
       args: [sendErrorPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env },
-    });
-  }
-  const baileysNewsletterPatcher = path.join(root, 'scripts', 'patch-baileys-newsletter-create.js');
-  if (fs.existsSync(baileysNewsletterPatcher)) {
-    steps.push({
-      name: 'Baileys newsletter-create parse fix (scripts/patch-baileys-newsletter-create.js --best-effort)',
-      command: process.execPath,
-      args: [baileysNewsletterPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env },
     });
   }
